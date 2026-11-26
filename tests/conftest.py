@@ -251,6 +251,25 @@ def general_metrics_in(user: str) -> list[str]:
     return [m.strip().rstrip(".") for m in line.split(",")]
 
 
+ISSUE_CATEGORISER = "You group the defects found"
+
+
+def scripted_issue_reply(user: str) -> dict[str, Any]:
+    """The issue categoriser (D265): every bug of the batch in one category, created in the
+    first batch and reused by later ones."""
+    batch = user.split("## BUGS IN THIS BATCH", 1)[1].split("## RULES", 1)[0]
+    bug_ids = re.findall(r'"bug_id": "(BUG_\d+)"', batch)
+    first = "none yet" in user.split("## EXISTING CATEGORIES", 1)[1].split("##", 1)[0]
+    return {
+        "new_categories": (
+            [{"name": "Wrong answers", "description": "Answers do not match the request."}]
+            if first
+            else []
+        ),
+        "assignments": [{"bug_id": i, "category": "Wrong answers"} for i in bug_ids],
+    }
+
+
 def scripted_judge(
     fail_on: str | None = None, *, failing: str | None = None, classification: str = "answered"
 ) -> Judge:
@@ -268,6 +287,8 @@ def scripted_judge(
     def judge(system: str, user: str) -> dict[str, Any]:
         if "Retrieval and Grounding Judge" in system:
             return scripted_retrieval_reply(user)
+        if ISSUE_CATEGORISER in system:
+            return scripted_issue_reply(user)
         metrics = general_metrics_in(user)
         answer = user.split("Product response (", 1)[1]
         bad = fail_on is not None and fail_on in answer

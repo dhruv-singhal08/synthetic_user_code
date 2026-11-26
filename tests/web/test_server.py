@@ -502,7 +502,7 @@ def test_product_login_is_checked_kept_in_memory_and_used_for_execute(
 # --- pipeline through the API -------------------------------------------------------------------
 
 
-def test_full_flow_with_mock_product_fills_one_csv(client: TestClient) -> None:
+def test_full_flow_with_mock_product_fills_one_csv(client: TestClient, tmp_path: Path) -> None:
     run_id = _run(client)
     client.post(f"/api/runs/{run_id}/contract", json={"url": "https://nl2sql.example.com"})
 
@@ -543,7 +543,29 @@ def test_full_flow_with_mock_product_fills_one_csv(client: TestClient) -> None:
         "not_applicable",
     )
     assert final["detail"]["accuracy"] == final["detail"]["task_success_rate"] == 0.5
-    assert final["issue_summary"]["issues"][0]["theme"] == "joins_and_relationships"
+    # app.fake.yaml turns categorisation off (its static script cannot know the bug ids)
+    assert final["issue_summary"] is None and "issue_summary.json" not in final["artifacts"]
+    stored = {
+        "created_at": "2026-11-25T00:00:00Z",
+        "status": "complete",
+        "bugs": 1,
+        "batches": 1,
+        "categories": [
+            {
+                "category_id": "CAT_001",
+                "name": "Wrong answers",
+                "description": "Answers do not match the request.",
+                "bug_ids": ["BUG_001"],
+                "severity": "high",
+                "question_ids": [failed["question_id"]],
+            }
+        ],
+    }
+    (tmp_path / "artifacts" / "runs" / run_id / "issue_summary.json").write_text(
+        json.dumps(stored), encoding="utf-8"
+    )
+    shown = client.get(f"/api/runs/{run_id}").json()["issue_summary"]
+    assert shown["categories"][0]["bug_ids"] == ["BUG_001"] and shown["status"] == "complete"
     assert final["kpis"]["judged"] == 2 and final["kpis"]["new_bugs"] == 1
     assert final["metric_config"]["selected_metric_ids"] == final["metric_ids"]
     assert {"kpis.json", "kpis.csv"} <= set(final["artifacts"])
@@ -872,3 +894,69 @@ def test_ui_has_the_evaluation_guidance_controls(client: TestClient) -> None:
     for element in ("guidance-text", "guidance-file", "guidance-status", "save-guidance"):
         assert f'id="{element}"' in page and f"#{element}" in script, element
     assert "/evaluation-guidance" in script
+
+
+# --- node-level evaluation + RCA (D266) ---------------------------------------------------------
+
+NODE_INFO = """
+product: sample
+trace_api:
+  eval_url: "http://127.0.0.1:9/sessions/{session_id}/eval"
+  raw_url: "http://127.0.0.1:9/sessions/{session_id}?view=raw"
+  timeout_seconds: 5
+nodes:
+  - id: sql_generation
+    name: SQL generation
+    purpose: writes SQL
+    final_answer_metrics: [semantic_correctness]
+"""
+
+
+def test_node_evaluation_is_optional_and_never_changes_answer_results(client: TestClient) -> None:
+    run_id = _run(client)
+    client.post(f"/api/runs/{run_id}/contract", json={"url": "https://nl2sql.example.com"})
+    before = _steps(client, run_id, "reference", "scenarios", "questions", "execute", "evaluate")
+    # off by default: nothing extra is produced or shown
+    assert before["state"]["node_evaluation"] is False
+    assert before["node_evaluation"] is None and before["rca"] is None
+    assert client.post(f"/api/runs/{run_id}/node-evaluation").status_code == 400
+    # turning it on needs valid node information
+    refused = client.post(f"/api/runs/{run_id}/nodes", data={"enabled": "true"})
+    assert refused.status_code == 400 and "node information" in refused.text
+    bad = client.post(f"/api/runs/{run_id}/nodes", data={"enabled": "true", "node_text": "x: ["})
+    assert bad.status_code >= 400
+    on = client.post(f"/api/runs/{run_id}/nodes", data={"enabled": "true", "node_text": NODE_INFO})
+    assert on.status_code == 200 and on.json()["state"]["node_evaluation"] is True
+    assert "sql_generation" in on.json()["node_catalog_text"]
+
+    # the trace API is unreachable here: recorded per question, the call still succeeds
+    nodes = client.post(f"/api/runs/{run_id}/node-evaluation").json()
+    report = nodes["node_evaluation"]
+    assert report["questions"] and all(
+        q["trace_status"] == "unavailable" for q in report["questions"]
+    )
+    assert nodes["rows"] == before["rows"] and nodes["kpis"] == before["kpis"]
+    rca = client.post(f"/api/runs/{run_id}/rca").json()["rca"]
+    assert rca["results"] and all(r["status"] == "failed" for r in rca["results"])
+
+    # with the toggle on, the Evaluate step runs node evaluation too; a new evaluation drops RCA
+    again = _steps(client, run_id, "evaluate")
+    assert again["detail"]["node_evaluation_questions"] == len(report["questions"])
+    assert again["rca"] is None and again["node_evaluation"] is not None
+    # off again: the information is kept, results stay as they are
+    off = client.post(f"/api/runs/{run_id}/nodes", data={"enabled": "false"}).json()
+    assert off["state"]["node_evaluation"] is False and off["node_catalog_text"]
+    assert client.get("/api/node-template").status_code == 200
+
+
+def test_node_information_file_upload(client: TestClient) -> None:
+    """The shipped file next to the product adapter uploads as the run's node information."""
+    run_id = _run(client)
+    shipped = (REPO_ROOT / "config" / "products" / "generate_sql.nodes.yaml").read_bytes()
+    body = client.post(
+        f"/api/runs/{run_id}/nodes",
+        data={"enabled": "true"},
+        files={"node_file": ("generate_sql.nodes.yaml", shipped)},
+    ).json()
+    assert body["state"]["node_evaluation"] is True
+    assert body["node_catalog_text"] == shipped.decode("utf-8")

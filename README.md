@@ -179,6 +179,12 @@ Secrets are read **only** from the environment; a `secrets:` key in YAML is an e
 | `evaluation.sql_dialect` | `null` | Explicit SQL dialect for the parser (never guessed) |
 | `evaluation.catalog_namespaces` | `null` | Qualifiers accepted on table names in generated SQL (`ns.table`): `null` = any qualifier is dropped before the exact catalog lookup; a list = only these (D230) |
 | `evaluation.reference_lookup.enabled` | `true` | The General Judge may request ONE batch of exact catalog lookups (one extra call) on SQL + data-catalog runs; `false` = one call, deterministic reconciliation only (D231) |
+| `evaluation.issue_summary.enabled` | `true` | After evaluation, the LLM groups the run's bugs into product-manager categories it names from the bugs themselves (no predefined list) -> `issue_summary.json`, the report's "Summary of issues identified"; `false` = no call (D265) |
+| `evaluation.issue_summary.batch_size` | `25` | Bugs per categorisation call; later batches get the categories so far and reuse or add to them |
+| `evaluation.issue_summary.max_categories` | `8` | Categories per run |
+| `evaluation.node_evaluation.max_node_chars` | `6000` | Node-level evaluation (only when a run turns it on, D266): characters of each node run's input / output sent to the Node Judge |
+| `evaluation.node_evaluation.max_raw_log_chars` | `150000` | Characters of a raw session log (after de-duplication) sent to one RCA call |
+| `evaluation.node_evaluation.max_concurrency` | `4` | Node-trace / raw-log API calls at once |
 | `evaluation.reference_lookup.max_requests` | `10` | Lookups allowed in that batch (1-50) |
 | `generation.question.diversity_check` | `true` | Flag near-duplicate questions of one scenario (same structure + similar content words) and expectations copied between questions; uses the existing retry (D239) |
 | `generation.question.max_question_similarity` | `0.6` | Content-word similarity (0-1) at which same-structure questions count as near-duplicates |
@@ -448,6 +454,37 @@ variable. Example: `config/products/generate_sql.adapter.yaml`.
   lock the account), and a fresh token the product still rejects stops too: the remaining
   questions are recorded as `NotSent` errors; fix the login and run Execute again from the first
   question with that error. Without `options.auth` nothing changes.
+
+## Node-level evaluation and RCA (optional, D266)
+
+For a multi-step product (e.g. the Insights NL2SQL agent), scores each internal node and explains
+failed questions. Off by default; it never changes the answer evaluation, its scores or its files.
+
+1. **Turn it on** under Evaluation > Node-level evaluation and give the **node information** (YAML).
+   For the Insights NL2SQL agent upload `config/products/generate_sql.nodes.yaml` (next to its
+   product adapter `generate_sql.adapter.yaml`; its comments document the API contract and every
+   check). "Insert the example" and `/api/node-template` serve the same file:
+   - `trace_api.eval_url`: the product's node trace per session (`{session_id}`), evaluation
+     contract v1.0: `turns`, `final`, `retrieved_schemas`, `node_runs[]` with `seq`, `node`,
+     `run`, `turn`, `status`, `error`, `input`, `output` (unknown fields are ignored);
+   - `trace_api.raw_url`: the full raw session log (RCA only);
+   - `nodes`: per node its code checks (`allowed_values`, `expectations` on known facts,
+     `catalog_tables` / `catalog_columns`, `covers_cheat_sheet_tables`, `final_answer_metrics`,
+     `verdict_agreement`) and the `rubric` the Node Judge applies, written from the node's prompt.
+2. **Node accuracy** runs after the Evaluate step (or "Run node evaluation"): per question the
+   trace is fetched by the recorded session id; code checks first (a failed one scores 0), then
+   ONE Node Judge call for the rubric nodes (evidence must be an exact quote; a node wrong only
+   because of its input is *inherited*). Report: pass rate per node, own failures, inherited,
+   did not run, first failing node, and the validator's verdict agreement with the answer
+   evaluation (agree / false pass / false fail). Stored in `node_evaluation.json`.
+3. **Run RCA** (report page) analyses each failed, errored / timed out, or unanswered supported
+   question from its raw log (repeated long text de-duplicated, then bounded with a cut note):
+   causal chain from the node where it began, each step with an exact log quote, owner
+   (product / test_question / evaluator / infrastructure) and a fix. Stored in `rca.json`.
+
+A missing trace / raw log or a failed LLM call is recorded per question, never fatal. A new
+evaluation deletes both files. Tunables: `evaluation.node_evaluation` (`max_node_chars`,
+`max_raw_log_chars`, `max_concurrency`).
 
 ## Evaluation guidance (optional, D237)
 

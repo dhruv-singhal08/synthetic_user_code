@@ -277,6 +277,25 @@
           </div>
         </div>
       </article>
+      <article class="card" id="node-card">
+        <div class="card-head"><div><h2>Node-level evaluation <span class="opt">optional</span></h2><p class="card-sub">Scores each internal node of the product (intent, table selection, entity mapping, SQL generation, ...) from its session trace, and enables root-cause analysis of failed questions · runs after the answer evaluation and never changes it</p></div>
+          <label class="toggle"><input type="checkbox" id="node-enabled"><span id="node-enabled-label">Off</span></label></div>
+        <div class="card-body custom-grid hidden" id="node-body">
+          <div>
+            <label class="label" for="node-text">Node information (YAML)</label>
+            <textarea id="node-text" rows="12" spellcheck="false" placeholder="product, trace_api (eval_url, raw_url) and the nodes to evaluate, each with its checks and rubric"></textarea>
+          </div>
+          <div>
+            <label class="label" for="node-file">Or upload a file</label>
+            <input id="node-file" type="file" accept=".yaml,.yml,.json">
+            <p class="help">What to give: one YAML file with <b>product</b>, <b>trace_api</b> (<code>eval_url</code> = the node trace per session, <code>raw_url</code> = the raw log for RCA, both with <code>{session_id}</code>) and <b>nodes</b> (per node: id as in the trace, purpose, code checks, rubric). For the Insights NL2SQL agent upload <code>config/products/generate_sql.nodes.yaml</code> (next to its product adapter), or:</p>
+            <p class="help"><a href="#" id="node-example">Insert the example</a> (that same file, 7 nodes) · <a href="/api/node-template">download it</a></p>
+            <p class="help" id="node-status">Node-level evaluation is off.</p>
+            <button type="button" class="btn btn-sm" id="save-nodes">Save</button>
+            <button type="button" class="btn btn-sm btn-primary hidden" id="run-nodes">Run node evaluation</button>
+          </div>
+        </div>
+      </article>
       <article class="card">
         <div class="card-head"><div><h2>Generation</h2><p class="card-sub">Applies to the whole run</p></div></div>
         <div class="card-body gen-grid">
@@ -406,6 +425,24 @@
         </li>
       </ol>
 
+      <p class="hint stepper-extra-label">Optional · node-level (Evaluation tab › Node-level evaluation) · never changes the answer evaluation</p>
+      <ol class="stepper stepper-extra">
+        <li class="step" data-extra="nodes">
+          <div class="step-head"><span class="step-dot">5</span><span class="step-status">Off</span></div>
+          <h3>Node evaluation</h3>
+          <p class="step-desc">Scores each internal node of the product (intent, tables, entities, SQL, validator) from its session trace.</p>
+          <div class="step-result"></div>
+          <button class="btn step-btn" type="button" id="step-nodes" disabled>Run</button>
+        </li>
+        <li class="step" data-extra="rca">
+          <div class="step-head"><span class="step-dot">6</span><span class="step-status">Off</span></div>
+          <h3>Root-cause analysis</h3>
+          <p class="step-desc">Traces each failed question through the product's raw session log to the node where it went wrong.</p>
+          <div class="step-result"></div>
+          <button class="btn step-btn" type="button" id="step-rca" disabled>Run</button>
+        </li>
+      </ol>
+
       <div class="progress-row">
         <div class="progress" aria-hidden="true"><div id="progress-bar"></div></div>
         <span id="progress-label" class="hint">0 of 4 steps</span>
@@ -446,7 +483,7 @@
       <div class="metrics" id="metric-cards"></div>
 
       <div id="issues-block">
-        <h2 class="section-title">Summary of issues identified <span class="section-note">Standardized, actionable themes · expand a theme to inspect failing questions</span></h2>
+        <h2 class="section-title">Summary of issues identified <span class="section-note">Bugs grouped into categories from this run's results · open a bug or view its failing questions</span></h2>
         <p class="issues-sub" id="issues-sub"></p>
         <div id="issues" class="issues"></div>
       </div>
@@ -454,6 +491,18 @@
       <div id="bugs-block">
         <h2 class="section-title">Bug candidates <span class="section-note">Need review before filing</span></h2>
         <div id="bugs"></div>
+      </div>
+
+      <div id="nodes-block" class="hidden">
+        <h2 class="section-title">Node accuracy <span class="section-note">Each internal node judged on its own input · separate from the answer accuracy above</span></h2>
+        <p class="issues-sub" id="nodes-sub"></p>
+        <div class="card"><div class="table-wrap flat"><table class="table" id="nodes-table"><thead></thead><tbody></tbody></table></div></div>
+      </div>
+
+      <div id="rca-block" class="hidden">
+        <h2 class="section-title">Root-cause analysis <span class="section-note">Failed questions traced through the raw session log · on demand</span></h2>
+        <p class="issues-sub" id="rca-sub"></p>
+        <div id="rca" class="issues"></div>
       </div>
 
       <div id="breakdown-block">

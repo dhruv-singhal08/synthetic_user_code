@@ -1,0 +1,72 @@
+# Prompt text for the issue categoriser (issue_summary.py, D265): one call per batch of bugs
+# after evaluation. issue_prompt.py fills every ${placeholder}; a literal dollar sign is
+# written $$.
+
+system: >-
+  You group the defects found while testing a conversational product into categories that a
+  product manager can act on. You use only the defects you are given and never invent new ones.
+  You reply with a single JSON object and nothing else.
+
+user: |
+  ## TASK
+  Put every bug below into exactly one category. Reuse an existing category whenever the bug
+  fits it; create a new category only when none of the existing ones fits.
+
+  ## PRODUCT
+  ${product_name}: ${product_description}
+
+  ## EXISTING CATEGORIES
+  ${existing}
+
+  ## BUGS IN THIS BATCH
+  One JSON object per line (likely_cause is the evaluator's reading of why it happened):
+  ${bugs}
+
+  ## RULES
+  - Base categories only on the bugs: a category names the problem its bugs share, in plain
+    product language (what goes wrong for the user), not metric names or internal labels.
+  - name: at most ${max_name_words} words; description: one sentence on what goes wrong.
+  - Categories must not overlap. Prefer a few broad categories over many narrow ones.
+  - To reuse an existing category, write its name exactly as listed. Existing categories cannot
+    be renamed or changed.
+  - new_categories: only categories created in this reply, each used by at least one bug. At
+    most ${remaining} new categories may be created${cap_note}.
+  - assignments: every bug_id of this batch exactly once; no other bug ids.
+
+  ## OUTPUT CONTRACT
+  ${contract}
+
+  ## PROHIBITED
+  - Inventing bugs, bug ids or details that are not in the bugs above.
+  - Any text outside the JSON object.
+
+no_categories: "none yet (this is the first batch)"
+cap_reached: " (the limit is reached: reuse the existing categories)"
+
+example:
+  new_categories:
+    - name: "<short category name>"
+      description: "<one sentence: what goes wrong for the user>"
+  assignments:
+    - bug_id: "<a bug_id of this batch>"
+      category: "<an existing category name or a new_categories name>"
+
+# Retry feedback (issue_summary.py).
+unknown_bug: >-
+  ${bug_id} is not a bug of this batch: assign only the listed bug ids
+duplicate_bug: >-
+  ${bug_id} is assigned more than once: assign every bug exactly once
+missing_bugs: >-
+  bugs ${bug_ids} are not assigned: assign every bug of this batch
+unknown_category: >-
+  ${bug_id} uses category "${category}", which is neither an existing category nor in
+  new_categories
+category_exists: >-
+  new category "${name}" already exists: reuse it by its exact name instead of creating it
+duplicate_category: >-
+  new category "${name}" is listed more than once
+unused_category: >-
+  new category "${name}" has no bug: create only categories that bugs use
+too_many_categories: >-
+  ${count} new categories created but at most ${remaining} may be: merge them or reuse
+  existing categories

@@ -13,8 +13,7 @@ from synthetic_user.models.kpi import RunKpis
 from synthetic_user.models.metrics import CustomMetricInput, MetricAvailability, MetricSelection
 from synthetic_user.models.run import GenerationMode
 from synthetic_user.models.scenario import Scenario
-from synthetic_user.nodes.evaluator.kpis import compute_kpis, consolidate_findings, kpis_csv
-from synthetic_user.nodes.evaluator.no_sql import NO_SQL_REASON
+from synthetic_user.nodes.evaluator.kpis import compute_kpis, kpis_csv
 
 SQL_CONFIG = builtin_metric_config(
     ["semantic_correctness", "rules_adherence", "schema_faithfulness"]
@@ -221,58 +220,6 @@ def test_empty_run_has_no_rates(sample_scenarios: list[Scenario]) -> None:
     assert kpis_csv(kpis).count("\n") == 15  # header + accuracy + 3x2 metric rows + 7 others
 
 
-def test_findings_are_consolidated_into_stable_themes() -> None:
-    evaluations = [
-        _evaluation(
-            1,
-            "SCN_001",
-            "fail",
-            _metrics(1, 0, 1),
-            [_finding(1, "high", False, "rules_adherence", "Uses an invalid join on merchant_id")],
-        ),
-        _evaluation(
-            2,
-            "SCN_001",
-            "fail",
-            _metrics(1, 0, 1),
-            [_finding(2, "medium", False, "rules_adherence", "The join key is wrong")],
-        ),
-        _evaluation(
-            3,
-            "SCN_003",
-            "fail",
-            _metrics(1, 1, 0.5),
-            [_finding(3, "low", True, "schema_faithfulness", "Uses an undocumented column")],
-        ),
-    ]
-    summary = consolidate_findings(evaluations)
-    assert (summary.total_findings, summary.affected_questions) == (3, 3)
-    joins, schema = summary.issues
-    assert (joins.issue_id, joins.theme, joins.severity) == (
-        "ISSUE_001",
-        "joins_and_relationships",
-        "high",
-    )
-    assert joins.affected_question_ids == ["Q_001", "Q_002"] and joins.occurrences == 2
-    assert (schema.theme, schema.known_gap) == ("schema_and_identifiers", True)
-
-
-def test_timeouts_of_a_sql_product_become_one_no_sql_issue() -> None:
-    """No-SQL is decided by the evaluator (selected SQL metrics), never by a product keyword."""
-    executions = [
-        _execution(1, {"outcome": "timeout"}, None),
-        _execution(2, {"outcome": "answered", "text": "no query"}, 10),
-    ]
-    evaluations = [
-        _evaluation(1, "SCN_001", None, outcome="timeout", notes=[NO_SQL_REASON]),
-        _evaluation(2, "SCN_001", "fail", _metrics(0, None, 1), notes=[NO_SQL_REASON]),
-    ]
-    summary = consolidate_findings(evaluations, executions, SQL_CONFIG)
-    (issue,) = summary.issues
-    assert issue.theme == "no_sql_generated" and issue.affected_question_ids == ["Q_001", "Q_002"]
-    assert "availability" in issue.categories
-
-
 def test_old_evaluations_and_kpis_stay_readable() -> None:
     legacy = _evaluation(1, "SCN_001", "pass", None).model_dump(mode="json")
     for key in ("schema_version", "metric_config_id"):
@@ -447,7 +394,7 @@ def test_mrr_per_question_and_run_level_with_exclusions() -> None:
     assert table["MRR (run level)"][1:4] == ["0.333", "4", "1 missing rank, 1 other"]
 
 
-def test_compiler_failures_reported_and_custom_findings_consolidated() -> None:
+def test_compiler_failures_reported() -> None:
     selection = MetricSelection(
         selected_metrics=["relevance"],
         custom_inputs=[
@@ -498,7 +445,3 @@ def test_compiler_failures_reported_and_custom_findings_consolidated() -> None:
     )
     assert (by["custom_02"].unavailable, by["custom_02"].evaluation_error) == (1, 0)
     assert by["custom_02"].notes
-    # findings of a custom metric consolidate without a fixed fallback map (no KeyError)
-    summary = consolidate_findings(evaluations, [], config)
-    (issue,) = summary.issues
-    assert issue.theme == "other_custom_01" and issue.title == "Workflow adherence issues"

@@ -25,11 +25,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from pydantic import Field, JsonValue
 
 from synthetic_user import __version__
 from synthetic_user.adapters.base import ProductAdapter
+from synthetic_user.adapters.node_trace import NodeTraceClient
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import (
     ArtifactIntegrityError,
@@ -47,6 +49,7 @@ from synthetic_user.models.evaluation import BugCandidate, EvaluationResult
 from synthetic_user.models.execution import ExecutionRecord, ProductOutcome
 from synthetic_user.models.kpi import RunKpis
 from synthetic_user.models.metrics import MetricSelection, ResolvedMetricConfig
+from synthetic_user.models.node_eval import NodeCatalog, NodeEvaluationReport, RcaReport
 from synthetic_user.models.persona import Persona
 from synthetic_user.models.product import ProductDescription
 from synthetic_user.models.question import QuestionCase, RejectedQuestion
@@ -55,9 +58,12 @@ from synthetic_user.models.run import EvaluationGuidance, GenerationMode, RunMan
 from synthetic_user.models.scenario import RejectedScenario, Scenario
 from synthetic_user.nodes.evaluator import EvaluationCase, Evaluator
 from synthetic_user.nodes.evaluator.bugs import consolidate_bugs
+from synthetic_user.nodes.evaluator.issue_summary import IssueCategoriser
 from synthetic_user.nodes.evaluator.kpis import compute_kpis, kpis_csv
 from synthetic_user.nodes.executor.executor import ProductExecutor
+from synthetic_user.nodes.node_eval.evaluator import NodeCase, NodeEvaluator
 from synthetic_user.nodes.question.generator import QuestionGenerator
+from synthetic_user.nodes.rca.analyst import RcaCase, RootCauseAnalyst
 from synthetic_user.nodes.scenario.generator import ScenarioGenerator
 from synthetic_user.references.pack import edit_pack
 from synthetic_user.storage.json_store import JsonArtifactStore
@@ -98,14 +104,21 @@ STEP_ARTIFACTS: dict[Step, dict[str, str]] = {
         "bug_candidates": "bug_candidates.json",
         "kpis": "kpis.json",
         "kpis_csv": "kpis.csv",
+        "issue_summary": "issue_summary.json",
+        # Node-level evaluation and RCA (D266): written later, on request; never required.
+        "node_evaluation": "node_evaluation.json",
+        "rca": "rca.json",
     },
 }
 # Raw product responses (when the adapter supplies them): runs/<run_id>/raw/<execution_id>.json
 RAW_DIR = "raw"
 # Artifact integrity problems quoted in one error message.
 MAX_PROBLEMS_SHOWN = 10
-# Written only for grounded NL2SQL scenarios.
-OPTIONAL_ARTIFACTS = frozenset({"reference_packs"})
+# reference_packs: written only for grounded scenarios. issue_summary: only when enabled (and
+# absent in runs evaluated before D265).
+OPTIONAL_ARTIFACTS = frozenset({"reference_packs", "issue_summary", "node_evaluation", "rca"})
+# Written after the evaluate step (D266): a new evaluation deletes them (their results are stale).
+LATER_EVALUATE_ARTIFACTS = frozenset({"node_evaluation", "rca"})
 
 
 @dataclass(frozen=True)
@@ -622,10 +635,136 @@ class SyntheticUserPipeline:
         self._store.write_models(self._file(run_id, "bug_candidates"), bugs, BugCandidate)
         self._store.write_model(self._file(run_id, "kpis"), kpis)
         self._store.write_text(self._file(run_id, "kpis_csv"), kpis_csv(kpis))
+        for key in LATER_EVALUATE_ARTIFACTS:
+            self._store.delete(self._file(run_id, key))
+        skip = await self._write_issue_summary(run_id, bugs, inputs.product)
+        skip = skip | LATER_EVALUATE_ARTIFACTS
         self._save_manifest(
-            manifest.model_copy(update={"evaluation_guidance": guidance}), Step.EVALUATE
+            manifest.model_copy(update={"evaluation_guidance": guidance}), Step.EVALUATE, skip
         )
         return EvaluateStep(evaluations, bugs, kpis, reused=False)
+
+    # --- node-level evaluation and RCA (D266) -------------------------------------------
+
+    def _node_cases(self, run_id: str) -> list[tuple[Any, ...]]:
+        """(question, scenario, pack, execution, evaluation) of every executed question."""
+        scenarios = {s.id: s for s in self._load_scenarios(run_id)}
+        questions = {q.question_id: q for q in self._load_questions(run_id)}
+        packs = {p.pack_id: p for p in self._load_packs(run_id)}
+        evaluations = {
+            e.execution_id: e
+            for e in self._store.read_models(self._file(run_id, "evaluations"), EvaluationResult)
+        }
+        out: list[tuple[Any, ...]] = []
+        for execution in self._load_executions(run_id):
+            question = questions.get(execution.question_id)
+            if question is None:
+                continue
+            out.append(
+                (
+                    question,
+                    scenarios[question.scenario_id],
+                    packs.get(question.reference_pack_id or ""),
+                    execution,
+                    evaluations.get(execution.execution_id),
+                )
+            )
+        return out
+
+    async def evaluate_nodes(
+        self, run_id: str, inputs: RunInputs, catalog: NodeCatalog, client: NodeTraceClient
+    ) -> NodeEvaluationReport:
+        """Node accuracy of an evaluated run (node_evaluation.json); the answer evaluation and
+        its artifacts are only read."""
+        if not self._has(run_id, Step.EVALUATE):
+            raise ArtifactNotFoundError(f"Run {run_id} is not evaluated yet")
+        evaluator = NodeEvaluator(
+            self._llm,
+            self._settings,
+            self._log,
+            catalog=catalog,
+            client=client,
+            reference=inputs.reference,
+        )
+        cases = [NodeCase(*case) for case in self._node_cases(run_id)]
+        with self._named_trace(run_id, "node_evaluation"):
+            report = await evaluator.evaluate(cases)
+        self._store.write_model(self._file(run_id, "node_evaluation"), report)
+        self._log.info(
+            "Node evaluation: %d question(s), %d with a trace",
+            len(report.questions),
+            sum(1 for q in report.questions if q.trace_status.value == "ok"),
+        )
+        return report
+
+    async def analyse_failures(
+        self, run_id: str, catalog: NodeCatalog, client: NodeTraceClient
+    ) -> RcaReport:
+        """Root-cause analysis of the failed questions of an evaluated run (rca.json)."""
+        if not self._has(run_id, Step.EVALUATE):
+            raise ArtifactNotFoundError(f"Run {run_id} is not evaluated yet")
+        analyst = RootCauseAnalyst(
+            self._llm, self._settings, self._log, catalog=catalog, client=client
+        )
+        cases = [
+            RcaCase(question, scenario, execution, evaluation)
+            for question, scenario, _pack, execution, evaluation in self._node_cases(run_id)
+        ]
+        node_file = self._file(run_id, "node_evaluation")
+        node_results = (
+            {
+                q.question_id: q
+                for q in self._store.read_model(node_file, NodeEvaluationReport).questions
+            }
+            if self._store.exists(node_file)
+            else {}
+        )
+        with self._named_trace(run_id, "rca"):
+            report = await analyst.analyse(cases, node_results)
+        self._store.write_model(self._file(run_id, "rca"), report)
+        self._log.info("RCA: %d failed question(s) analysed", len(report.results))
+        return report
+
+    @contextmanager
+    def _named_trace(self, run_id: str, name: str) -> Iterator[None]:
+        if not self._settings.trace.enabled:
+            yield
+            return
+        with trace_step(
+            self._store.path_for(run_artifact(run_id, RUN_LOG)),
+            run_id,
+            name,
+            max_field_chars=self._settings.trace.max_field_chars,
+        ):
+            yield
+
+    async def _write_issue_summary(
+        self, run_id: str, bugs: Sequence[BugCandidate], product: ProductDescription
+    ) -> frozenset[str]:
+        """The bugs grouped into PM categories (D265), after the evaluation artifacts are
+        written; a failed batch is recorded in the summary, never raised. The summary of an
+        earlier evaluation is deleted first (its bug ids are stale); disabled: no call. Returns
+        the artifacts not written."""
+        relative = self._file(run_id, "issue_summary")
+        self._store.delete(relative)
+        settings = self._settings.evaluation.issue_summary
+        if not settings.enabled:
+            return frozenset({"issue_summary"})
+        categoriser = IssueCategoriser(
+            self._llm, settings, self._log, max_retries=self._settings.llm.max_validation_retries
+        )
+        if self._settings.trace.enabled:
+            with trace_step(
+                self._store.path_for(run_artifact(run_id, RUN_LOG)),
+                run_id,
+                "issue_summary",
+                max_field_chars=self._settings.trace.max_field_chars,
+            ):
+                summary = await categoriser.categorise(bugs, product)
+        else:
+            summary = await categoriser.categorise(bugs, product)
+        self._store.write_model(relative, summary)
+        return frozenset()
 
     async def structure_guidance(
         self, run_id: str, guidance: EvaluationGuidance | None

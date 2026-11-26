@@ -534,6 +534,11 @@ select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3p
 .issue-action { font-size: 13px; color: var(--ink-2); }
 .issue-examples { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
 .issue-foot { font-size: 12.5px; color: var(--muted); }
+.issue-examples li { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.issue-bug { border: 0; background: none; padding: 0; font: inherit; color: var(--ink-2); text-align: left; cursor: pointer; }
+.issue-bug:hover { color: var(--ink); text-decoration: underline; }
+.issue-bug-meta { white-space: nowrap; }
+.issues-warn { color: #a35a00; }
 .link-btn { border: 0; background: none; padding: 0; font: inherit; font-size: 13px; font-weight: 600; color: var(--primary); cursor: pointer; align-self: flex-start; }
 .link-btn:hover { text-decoration: underline; }
 .filter-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; background: var(--primary-soft); color: var(--brand); border-radius: 999px; padding: 2px 4px 2px 12px; }
@@ -603,3 +608,6 @@ select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3p
   .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .ring, .stack div, .meter div, .score, .pill { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
+#nodes-table .link-btn { text-align: left; padding: 0; }
+.stepper-extra-label { margin: 14px 0 8px; }
+.stepper-extra .step:not(:last-child)::after { background: var(--line); }

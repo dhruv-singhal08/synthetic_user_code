@@ -800,3 +800,45 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   retryable), config/app*.yaml (both keys under llm), tests/llm/test_retrying.py (4),
   tests/llm/test_factory_and_adapters.py (wrapped client), README, DECISIONS.
 - NOT verified: a live SafeChain failure (the wait and retry are tested with a stub client).
+
+## Bug categories for product managers (2026-11-25) - user decision (D265)
+
+- Files: nodes/evaluator/issue_summary.py + issue_prompt.py + issue_prompt.yaml (new),
+  models/issues.py (new; old ConsolidatedIssue / IssueSummary removed from models/kpi.py),
+  nodes/evaluator/kpis.py (regex themes + consolidate_findings removed), pipeline.py (runs it at
+  the end of a (re-)evaluation; optional artifact issue_summary.json), core/config.py +
+  config/app.yaml / app.safechain.yaml (evaluation.issue_summary), app.fake.yaml (off),
+  web/workspace.py (reads the stored file), web/static app.js / app.css / index.html (category
+  cards: name, description, bugs -> drawer, severity, "View failing questions"; uncategorised
+  card; warning when incomplete), tests (test_issue_summary.py 6, conftest scripted judge answers
+  the categoriser, CLI run-mode, e2e disabled path, server read, prompt-file list; old regex-theme
+  tests removed), README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 887 passed, 2 deselected. Browser (Playwright + Brave,
+  offline, stored summary): category + uncategorised cards render, bug opens the drawer, the view
+  button filters the table, no console errors.
+- NOT verified: category quality with a real model (SafeChain) on a real run.
+
+## Node-level evaluation + RCA (2026-11-26) - user request (D266)
+
+- Files (new): models/node_eval.py, adapters/node_trace.py, nodes/node_eval/ (catalog.py,
+  checks.py, evaluator.py, judge_prompt.py/.yaml), nodes/rca/ (condense.py, analyst.py,
+  prompt.py/.yaml), web/static/node_template.yaml (Insights NL2SQL, 7 nodes),
+  tests/nodes/test_node_eval.py (9). Changed: core/config.py + app.yaml / app.safechain.yaml
+  (evaluation.node_evaluation), pipeline.py (evaluate_nodes, analyse_failures; optional
+  artifacts deleted on re-evaluation), web/workspace.py (toggle, node_catalog.yaml, results),
+  web/server.py (POST nodes / node-evaluation / rca, GET node-template; Evaluate step runs node
+  evaluation only when on), app.js / index.html / app.css (toggle card, Node accuracy table,
+  RCA section, drawer sections), tests/web/test_server.py (optional + results unchanged),
+  tests/prompts/test_prompt_files.py, README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 899 passed, 2 deselected. Browser (Playwright + Brave,
+  offline, stub trace API): toggle card, node table, RCA section, drawer node + RCA sections,
+  no console errors.
+- NOT verified: the real /sessions/{id}/eval and raw responses (built to the contract we defined;
+  node ids taken from the shared log); Node Judge / RCA quality with SafeChain.
+- Follow-up (same day): config/products/generate_sql.nodes.yaml (node information next to the
+  product adapter, comments document the API contract and every check; the UI example /
+  /api/node-template serve the identical file, test-enforced); Run page cards 5 Node evaluation
+  and 6 Root-cause analysis (frozen with the reason until on + evaluated); Evaluation-page help
+  on what to upload. Browser: toggle > upload file > Save > Run page cards Pending; no console
+  errors. Gate: pytest 900 passed.
+

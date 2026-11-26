@@ -50,6 +50,14 @@ evaluation:
   reference_lookup:          # bounded evidence lookups of the General Judge (SQL + data_catalog)
     enabled: true            # false = one judge call, deterministic reconciliation only
     max_requests: 10         # lookups the judge may request, all in ONE batch (one extra call)
+  issue_summary:              # bugs grouped into PM categories after evaluation (LLM, D265)
+    enabled: true            # false = no categorisation call; the bug list is shown as is
+    batch_size: 25           # bugs per call; later batches reuse the categories so far
+    max_categories: 8        # categories per run (the LLM names them from the bugs)
+  node_evaluation:            # node accuracy + RCA (D266): only when a run turns it on
+    max_node_chars: 6000     # per node run input / output sent to the Node Judge
+    max_raw_log_chars: 150000  # per raw session log sent to one RCA call (after de-duplication)
+    max_concurrency: 4       # node-trace / raw-log API calls at once
   artifact_max_chars: 8000   # max characters per artifact / chunk / tool trace sent to a judge
   max_custom_metrics: 20     # custom metrics per run (free text + workbook rows)
   max_custom_metric_chars: 2000

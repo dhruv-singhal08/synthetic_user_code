@@ -27,6 +27,7 @@ from synthetic_user.adapters.http_sse import HttpSseOptions
 from synthetic_user.core.config import AppConfig, ProductAdapterType
 from synthetic_user.core.exceptions import (
     ArtifactNotFoundError,
+    ConfigError,
     InputAssetError,
     format_validation_error,
 )
@@ -45,6 +46,7 @@ from synthetic_user.metrics.registry import validate_selected_ids
 from synthetic_user.models.base import NonEmptyStr, StrictModel
 from synthetic_user.models.evaluation import EvaluationResult
 from synthetic_user.models.execution import ContextSourceMode, ExecutionRecord
+from synthetic_user.models.issues import IssueSummary
 from synthetic_user.models.kpi import RunKpis
 from synthetic_user.models.metrics import (
     CustomMetricInput,
@@ -52,15 +54,16 @@ from synthetic_user.models.metrics import (
     MetricSelection,
     ResolvedMetricConfig,
 )
+from synthetic_user.models.node_eval import NodeCatalog, NodeEvaluationReport, RcaReport
 from synthetic_user.models.persona import ComplexityPreference, Persona
 from synthetic_user.models.product import ProductDescription
 from synthetic_user.models.question import QuestionCase, RejectedQuestion
 from synthetic_user.models.reference import DataCatalog, Reference, ReferenceKind, ReferencePack
 from synthetic_user.models.run import EvaluationGuidance
 from synthetic_user.models.scenario import RejectedScenario, Scenario
-from synthetic_user.nodes.evaluator.kpis import consolidate_findings
 from synthetic_user.nodes.evaluator.no_sql import NO_SQL_REASON, no_sql_execution, run_expects_sql
 from synthetic_user.nodes.evaluator.trace_tags import attach_trace_links
+from synthetic_user.nodes.node_eval.catalog import parse_node_catalog
 from synthetic_user.pipeline import STRUCTURED_GUIDANCE, RunInputs, Step, steps_from
 from synthetic_user.references.loader import GUIDE_SUFFIXES, parse_reference
 from synthetic_user.storage.json_store import JsonArtifactStore
@@ -79,6 +82,9 @@ YAML_KINDS: dict[str, tuple[type[BaseModel], str]] = {
 }
 INPUT_KINDS = (*YAML_KINDS, REFERENCE, GUIDE, CUSTOM_METRICS)
 RESULTS_CSV = "results.csv"
+NODE_CATALOG = "node_catalog.yaml"  # the run's node information (D266)
+NODE_EVALUATION = "node_evaluation.json"
+RCA = "rca.json"
 UI_STATE = "ui_state.json"
 CONTRACT_FILE = "product_contract.yaml"
 
@@ -139,6 +145,9 @@ class UiRunState(StrictModel):
     contract: ProductContract | None = None  # mock contract (D113)
     connection: ProductConnection | None = None  # real product: URL + uploaded contract
     steps_done: list[Step] = Field(default_factory=list)
+    # Node-level evaluation + RCA (D266): off unless the user turns it on and gives the node
+    # information (node_catalog.yaml in the run folder).
+    node_evaluation: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -859,8 +868,25 @@ class Workspace:
             "kpis": kpis.model_dump(mode="json") if kpis is not None else None,
             "executions": [e.model_dump(mode="json") for e in executions],
             "evaluations": [e.model_dump(mode="json") for e in evaluations],
-            "issue_summary": consolidate_findings(evaluations, executions, config).model_dump(
-                mode="json"
+            # Node-level evaluation and RCA (D266); None when not run.
+            "node_evaluation": (
+                node_report.model_dump(mode="json")
+                if (node_report := self._read(run_id, NODE_EVALUATION, NodeEvaluationReport))
+                is not None
+                else None
+            ),
+            "rca": (
+                rca.model_dump(mode="json")
+                if (rca := self._read(run_id, RCA, RcaReport)) is not None
+                else None
+            ),
+            "node_catalog_text": self.node_catalog_text(run_id),
+            # Bugs grouped into PM categories at evaluation time (D265); None before D265 or
+            # when disabled.
+            "issue_summary": (
+                summary.model_dump(mode="json")
+                if (summary := self._read(run_id, "issue_summary.json", IssueSummary)) is not None
+                else None
             ),
         }
         rejected_scenarios = self._read(run_id, "scenarios_rejected.json", list[RejectedScenario])
@@ -883,6 +909,30 @@ class Workspace:
                 if p.is_file()
             ),
         }
+
+    # --- node information (D266) ------------------------------------------------------------
+
+    def node_catalog_text(self, run_id: str) -> str | None:
+        relative = run_artifact(run_id, NODE_CATALOG)
+        if not self._store.exists(relative):
+            return None
+        return self._store.path_for(relative).read_text(encoding="utf-8")
+
+    def node_catalog(self, run_id: str) -> NodeCatalog | None:
+        text = self.node_catalog_text(run_id)
+        return parse_node_catalog(text) if text is not None else None
+
+    def save_node_settings(self, state: UiRunState, *, enabled: bool, text: str) -> UiRunState:
+        """Turn node evaluation on / off; new node information is validated before it is
+        saved (nothing is saved when it is invalid). Turning it off keeps the information."""
+        if text.strip():
+            parse_node_catalog(text)
+            self._store.write_text(run_artifact(state.run_id, NODE_CATALOG), text)
+        if enabled and self.node_catalog_text(state.run_id) is None:
+            raise ConfigError("Node-level evaluation needs the node information (YAML)")
+        updated = state.model_copy(update={"node_evaluation": enabled})
+        self.save_state(updated)
+        return updated
 
     def artifact_path(self, run_id: str, name: str) -> Path:
         relative = run_artifact(run_id, name)

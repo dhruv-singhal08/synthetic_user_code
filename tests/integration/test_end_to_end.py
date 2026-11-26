@@ -649,3 +649,20 @@ async def test_rerunning_questions_passes_the_earlier_ones_as_diversity_context(
     # the offline script repeats its questions: rejected as near-duplicates with the reason
     assert not step.questions
     assert all(r.reasons[0].startswith("near-duplicate of earlier question") for r in step.rejected)
+
+
+async def test_disabled_issue_summary_writes_none_and_drops_a_stale_one(
+    settings: AppConfig, inputs: RunInputs
+) -> None:
+    """app.fake.yaml turns the categorisation off (D265): no call, no file, and the summary of
+    an earlier evaluation is deleted (its bug ids would be stale)."""
+    assert not settings.evaluation.issue_summary.enabled
+    pipeline, _llm, _product = _pipeline(settings)
+    summary = await pipeline.run(inputs, run_id=RUN_ID)
+    run_dir = Path(summary.run_dir)
+    assert not (run_dir / "issue_summary.json").exists()
+    (run_dir / "issue_summary.json").write_text("{}", encoding="utf-8")
+    await pipeline.evaluate_executions(RUN_ID, inputs, force=True)
+    assert not (run_dir / "issue_summary.json").exists()
+    manifest = RunManifest.model_validate_json((run_dir / "manifest.json").read_bytes())
+    assert "issue_summary" not in manifest.artifacts and "evaluations" in manifest.artifacts

@@ -9,11 +9,7 @@ from typing import Any
 from pydantic import Field, model_validator
 
 from synthetic_user.models.base import NonEmptyStr, StrictModel
-from synthetic_user.models.evaluation import Severity
 from synthetic_user.models.run import GenerationMode
-
-# Example finding descriptions kept per consolidated issue.
-MAX_ISSUE_EXAMPLES = 3
 
 
 class MetricKpi(StrictModel):
@@ -69,29 +65,6 @@ class GroupKpi(StrictModel):
     judged: int = Field(ge=0)
     pass_rate: float | None
     metric_means: dict[NonEmptyStr, float | None]
-
-
-class ConsolidatedIssue(StrictModel):
-    """One standardized, actionable issue theme across question-level findings."""
-
-    issue_id: NonEmptyStr = Field(pattern=r"^ISSUE_\d{3,}$")
-    theme: NonEmptyStr = Field(pattern=r"^[a-z][a-z0-9_]+$")
-    categories: list[NonEmptyStr] = Field(min_length=1)
-    title: NonEmptyStr
-    recommended_action: NonEmptyStr
-    severity: Severity
-    occurrences: int = Field(ge=1)
-    affected_question_ids: list[NonEmptyStr] = Field(min_length=1)
-    # A timeout has no judge finding, but still belongs in the consolidated no-SQL issue.
-    finding_ids: list[NonEmptyStr] = Field(default_factory=list)
-    examples: list[NonEmptyStr] = Field(min_length=1, max_length=MAX_ISSUE_EXAMPLES)
-    known_gap: bool = False
-
-
-class IssueSummary(StrictModel):
-    total_findings: int = Field(ge=0)
-    affected_questions: int = Field(ge=0)
-    issues: list[ConsolidatedIssue] = Field(default_factory=list)
 
 
 # Very old KPI names that have no counterpart (they were hidden or removed, D206 / D207).

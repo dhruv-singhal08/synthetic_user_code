@@ -154,6 +154,28 @@ class ReferenceLookupSettings(_Section):
     max_requests: int = Field(default=10, ge=1, le=50)
 
 
+class IssueSummarySettings(_Section):
+    """Bugs grouped into product-manager categories after evaluation (D265): the LLM forms the
+    categories from the run's bugs in sequential batches; each later batch sees the categories
+    so far. A failed batch never fails the evaluation (its bugs stay uncategorised)."""
+
+    enabled: bool = True
+    batch_size: int = Field(default=25, ge=1)
+    max_categories: int = Field(default=8, ge=1, le=50)
+
+
+class NodeEvaluationSettings(_Section):
+    """Node-level evaluation and root-cause analysis (D266), used only when a run turns node
+    evaluation on and supplies its node information. Never changes the answer evaluation."""
+
+    # Characters of each node run's input / output sent to the Node Judge.
+    max_node_chars: int = Field(default=6_000, ge=500)
+    # Characters of a session's raw log (after de-duplication) sent to one RCA call.
+    max_raw_log_chars: int = Field(default=150_000, ge=5_000)
+    # Node-trace / raw-log API calls at once.
+    max_concurrency: int = Field(default=4, ge=1, le=32)
+
+
 class EvaluationSettings(_Section):
     # Built-in metric ids used when a run does not choose its own (CLI runs, UI default ticks).
     # The run's choice always wins; it is frozen in metric_config.json before scenarios.
@@ -166,6 +188,8 @@ class EvaluationSettings(_Section):
     # qualifier is dropped before the exact catalog lookup; a list = only these qualifiers.
     catalog_namespaces: list[str] | None = None
     reference_lookup: ReferenceLookupSettings = Field(default_factory=ReferenceLookupSettings)
+    issue_summary: IssueSummarySettings = Field(default_factory=IssueSummarySettings)
+    node_evaluation: NodeEvaluationSettings = Field(default_factory=NodeEvaluationSettings)
     # Per response artifact / tool trace / retrieved chunk included in a judge prompt.
     artifact_max_chars: int = Field(default=DEFAULT_ARTIFACT_MAX_CHARS, ge=1_000)
     # Custom metric input bounds (free text + workbook), checked before the compiler call.

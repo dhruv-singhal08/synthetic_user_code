@@ -28,6 +28,8 @@ reference:
 evaluation:
   # The offline sample product generates SQL: its runs select the SQL metrics too.
   default_metrics: [relevance, correctness, semantic_correctness, rules_adherence, schema_faithfulness]
+  issue_summary:
+    enabled: false           # the offline script cannot categorise the run's bug ids
 generation:
   scenario:
     scenario_count: 3

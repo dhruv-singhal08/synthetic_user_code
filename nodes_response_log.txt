@@ -1,0 +1,973 @@
+{
+  "meta": {
+    "source_file": "session_99e50243ec651873.json",
+    "thread_id": "hjj",
+    "exported_at": "2026-11-25T13:35:31Z",
+    "user_turns": [
+      {
+        "turn": 1,
+        "text": "Show airline routes ranked by YTD carbon footprint"
+      },
+      {
+        "turn": 2,
+        "type": "clarification_reply",
+        "text": "Show top 10 routes"
+      }
+    ],
+    "final_answer_field": "response (== sql_query)",
+    "final_sql": "SELECT a.route, SUM(a.ghg_emissions_based_on_defra_kgco2e) AS ytd_carbon_footprint_defra_kgco2e, SUM(a.ghg_emissions_based_on_epa_kgco2e) AS ytd_carbon_footprint_epa_kgco2e FROM gcsinsight.cf_airline_final_cdh a WHERE a.cg_id IN ('DUMMY') AND a.year = DATE_FORMAT(CURRENT_DATE(), '%Y') GROUP BY a.route ORDER BY ytd_carbon_footprint_defra_kgco2e DESC LIMIT 10",
+    "how_to_read": {
+      "input_state": "ACTUAL pre-task graph state at the node's checkpoint (from the log). It is what was AVAILABLE to the node; which fields the prompt actually injects is defined by your prompt template.",
+      "output": "ACTUAL channel writes by the node (from the log). For LLM nodes this is the parsed LLM result, not the raw completion.",
+      "duration_s": "Approximate: gap between this checkpoint and the next one. Not measured LLM latency.",
+      "not_in_log": [
+        "rendered prompt",
+        "raw LLM completion",
+        "model/temperature per call",
+        "token usage",
+        "retries inside a node"
+      ]
+    }
+  },
+  "shared_context": {
+    "schema": {
+      "table": "gcsinsight.cf_airline_final_cdh",
+      "description": "This table contains data about commercial transactions that occurred on airlines. The table has transaction details, cardmember info, merchant info and carbon footprint metrics.",
+      "categorical_columns": {
+        "card_mkt_rgn_nm": "VARCHAR(50) Card Region/continent region to which the cardmember belongs to",
+        "mkt_nm": "VARCHAR(100) Card Market/ Market /country to which the cardmember belongs to",
+        "bca_name": "VARCHAR(150) Basic Control Account (BCA) Name",
+        "cg_id": "VARCHAR(50) Basic Control Account (BCA) Number",
+        "prod_abbrv_nm": "VARCHAR(50) Product type or card type. Use this column when user mentions product type or product name. Values: CORPORATE CARD, BUSINESS TRAVEL ACCOUNT (BTA), CORPORATE PURCHASING CARD (CPC), CORPORATE MEETING CARD (CMC), BUYER INITIATED PAYMENT (BIP), VPAYMENT CC, VPAYMENT, CDEP CPC DEFINED EXPENSE, VPAYMENT CPC,",
+        "prod_class_nm": "VARCHAR(50) Product class name",
+        "validating_airline": "VARCHAR(50) Name of the validating airline. Use this as the default airline column.",
+        "from_country": "VARCHAR(50) Origin Country",
+        "from_city": "VARCHAR(100) Origin City",
+        "from_airport": "VARCHAR(20) Origin Airport/Travel point",
+        "to_country": "VARCHAR(50) Destination Country",
+        "to_city": "VARCHAR(100) Destination City",
+        "route": "VARCHAR(50) Non-Directional",
+        "to_airport": "VARCHAR(20) Destination Airport/Travel point",
+        "class_of_service_type": "VARCHAR(50) Class of service/ Travel class",
+        "from_country_region": "VARCHAR(50) Origin Region",
+        "to_country_region": "VARCHAR(50) Destination Region",
+        "haul_as_per_epa": "VARCHAR(50) Haul of the flight as per EPA",
+        "epa_year_haul": "VARCHAR(50) Concatenated year-haul as per EPA"
+      },
+      "non_categorical_columns": {
+        "tkt_no": "VARCHAR(50) Air Ticket Number",
+        "clnt_orgn_id": "VARCHAR(50) CID (Client Organization ID). One client_nm can have multiple Client Organization IDs -- PRIMARY KEY",
+        "card_account_number": "VARCHAR(50) Encrypted 15 digit card account number/CM15 - Unique card account/cardmember ID",
+        "cm15_masked": "VARCHAR(50) Masked 15 digit card account number/CM15 (First and last four digits are visible)",
+        "card_member_name": "VARCHAR(150) Cardmember name",
+        "emp_id": "VARCHAR(50) Employee ID",
+        "chain_number": "VARCHAR(50) Chain Number",
+        "miles": "BIGINT(20) Miles between origin and destination airport",
+        "spend": "DOUBLE Transaction Amount in USD",
+        "no_of_segments": "BIGINT(20) Number of segments in the route travelled",
+        "miles_per_segment": "DOUBLE Miles per segment",
+        "kms_flown": "DECIMAL(27,6) Kilometers flown on the route",
+        "year": "VARCHAR(4) Billing year in YYYY format",
+        "yr_mo_no": "VARCHAR(7) Billing month in YYYYMM format (FK -> gcsinsight.exch_rt_v2.bill_cycle_yr_mo_no)",
+        "trans_dt": "VARCHAR(20) Transaction date",
+        "defra_emission_factor_kgco2e_per_km": "VARCHAR(50) Defra emission factor",
+        "ghg_emissions_based_on_defra_kgco2e": "DOUBLE Greenhouse Gas Emissions as per DEFRA factor",
+        "us_epa_emisson_factor_kgco2e_per_km": "VARCHAR(50) EPA emission factor",
+        "ghg_emissions_based_on_epa_kgco2e": "DOUBLE Greenhouse Gas Emissions as per EPA factor"
+      },
+      "note": "shared_full_schema_ddl = categorical + non_categorical columns. All three DDL strings carry the same rules + calculated fields.",
+      "table_rules": [
+        "1. This table contains data from 202310 bill year-month to 202609 bill year-month.",
+        "2. This table does not contain MCA (Master Control Account). CID and BCA are the only client identifiers available.",
+        "3. This table includes cg_id.",
+        "4. The default currency is USD. If the user wants the amount in another currency, they should specify it in their query.",
+        "5. If the user requests carbon footprint/greenhouse gas emissions without specifying a methodology, return both EPA and DEFRA results. DEFRA and EPA carbon emissions are calculated using different methodologies and are not comparable. They can't be added with each other - even across categories",
+        "6. Always provide the unit and methodology of carbon footprint in the column alias displayed to the user.",
+        "7. When user query requires market filter, avoid using GDC markets in the filter such as USA GDC even if they are present in retrieved categorical values, unless explicitly mentioned by the user.",
+        "8. There are two types of date columns in this table: bill date related or transaction date. The default date column to use is the bill date related column. If the user wants to use transaction date, they should specify it in their query.",
+        "9. There is no strict requirement for the user to mention time period in their query.",
+        "10. How to use date related business terms: i) ytd (year to date) or this year = extract current year from CURRENT_DATE and use that to filter on appropriate data column. For ytd, It doesn't matter if you include current month or not because data is not available for current month. ii) r12 (rolling 12 months or last 12 months) = extract current year and month from CURRENT_DATE and use that to filter date for last 12 months. iii) yoy (year over year) = extract current year and month from CURRENT_DATE and use that to filter date for last 12 months and the same period in the previous year. For yoy/r12/last 12 months, exclude current month from last 12 months because current month is ongoing and doesn't have complete month's data.",
+        "11. Categorical values will not be retrieved for cardmember name. Always capitalize user provided cardmember name while applying filters in SQL",
+        "12. If a user requests card account or cardmember details, and the SQL query does not require calculations, GROUP BY clauses, or joins involving CM15, then use the masked CM15 column in select statement instead of CM15.",
+        "13. Never use masked cm15 column in calculations/aggregations such as count() or join conditions. This is because masked cm15 column is not a unique identifier and can have duplicates.",
+        "14. Never use masked CM15 column by itself in group by without card account number or cardmember name.",
+        "15. The purpose of masked CM15 column is to display masked card account number to end users - but it should never be used for calculations and joins.",
+        "16. Never display encrypted identifiers (cm13, cm15/card account number) in SQL output. Use them only for grouping, joining and counting. Whenever the output identifies cardmembers or card accounts, display masked cm15 and the cardmember name instead.",
+        "17. Corporate card is one specific product of the bank's corporate program. Do not conflate it with corporate meeting and purchasing cards and no need to clarify with the user. Also do not conflate it with general terms such as commercial card, corporate program etc.",
+        "18. Rules for standardization of output: i) if the user asks for cardmember level output with details, always show the following columns unless user overrides: cm15_masked, card_member_name, emp_id, prod_abbrv_nm, clnt_orgn_id, cg_id. ii) if the user asks for transaction level output with details, always show the following columns unless user overrides: cm15_masked, card_member_name, emp_id, card_mkt_rgn_nm, mkt_nm, client_nm, clnt_orgn_id, client_orgn_name, cg_id, bca_name, prod_abbrv_nm, tkt_no, airline_chain_name, validating_airline, route, from_airport, to_airport, class_of_service_type, trans_dt, yr_mo_no, spend",
+        "19. Synonyms: 1) buyer card = Buyer Initiated Payments (BIP) Product name/product type. 2) CPC = Corporate Purchasing Card - avoid using any other product type for filtering CPC"
+      ],
+      "calculated_fields": [
+        "cost per mile (CPM) for airlines = SUM(spend)/SUM(miles)",
+        "transaction volume = out of scope as it's a segment level table and not ticket/transaction level",
+        "number of tickets = COUNT(DISTINCT tkt_no) is unreliable - so we cannot use this formula. this metric is also out of scope."
+      ]
+    },
+    "matching_fewshot_queries": [
+      {
+        "query": "What is the total defra carbon footprint for airlines?",
+        "response": "SELECT SUM(ghg_emissions_based_on_defra_kgco2e) AS total_defra_carbon_footprint FROM gcsinsight.cf_airline_final_cdh WHERE cg_id IN ('DUMMY');"
+      },
+      {
+        "query": "What is the total epa carbon footprint for airlines?",
+        "response": "SELECT SUM(ghg_emissions_based_on_epa_kgco2e) AS total_epa_carbon_footprint FROM gcsinsight.cf_airline_final_cdh WHERE cg_id IN ('DUMMY');"
+      },
+      {
+        "query": "What is the total airline carbon footprint for each market as per defra?",
+        "response": "SELECT mkt_nm, SUM(ghg_emissions_based_on_defra_kgco2e) AS total_carbon_footprint FROM gcsinsight.cf_airline_final_cdh WHERE cg_id IN ('DUMMY') GROUP BY mkt_nm;"
+      }
+    ]
+  },
+  "execution_trace": [
+    {
+      "step": 0,
+      "node": "input_sanitization",
+      "output": {
+        "pii_flag": false,
+        "preprocessed_query": "Show airline routes ranked by YTD carbon footprint",
+        "message": null
+      }
+    },
+    {
+      "step": 2,
+      "node": "toxicity_detection || intent_classification",
+      "parallel": true,
+      "duration_s": 4.75
+    },
+    {
+      "step": 3,
+      "node": "intent_toxicity_router",
+      "output": {
+        "generate_query_flag": true,
+        "message": "Generate SQL Query"
+      }
+    },
+    {
+      "step": 4,
+      "node": "context_retrieval",
+      "duration_s": 4.38
+    },
+    {
+      "step": 5,
+      "node": "entity_mapper",
+      "duration_s": 4.14
+    },
+    {
+      "step": 6,
+      "node": "categorical_retrieval",
+      "duration_s": 0.02,
+      "output": {
+        "categorical_values_columns_concatenated": "",
+        "categorical_retrieval_output": {}
+      }
+    },
+    {
+      "step": 7,
+      "node": "entity_validation (run 1)",
+      "duration_s": 4.27
+    },
+    {
+      "step": 8,
+      "node": "prepare_clarification",
+      "output": {
+        "message": "Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?",
+        "need_user_clarification": "yes"
+      }
+    },
+    {
+      "step": 9,
+      "node": "await_clarification (interrupt -> resume)",
+      "resume_value": {
+        "text": "Show top 10 routes"
+      },
+      "note": "user think-time included in gap"
+    },
+    {
+      "step": 10,
+      "node": "entity_validation (run 2)",
+      "duration_s": 5.98
+    },
+    {
+      "step": 11,
+      "node": "sql_generation",
+      "duration_s": 3.7
+    },
+    {
+      "step": 12,
+      "node": "sql_postprocessing subgraph: sql_query_validator_llm_as_judge || sql_metadata_enrichment",
+      "parallel": true
+    }
+  ],
+  "nodes": {
+    "intent_classification": {
+      "executed": true,
+      "step": 2,
+      "checkpoint_id": "1f1e8d4a-7d17-6452-8002-b9eca067f8a2",
+      "task_id": "e0d5e608-28b4-412b-4083-1f632a76ccb2",
+      "input_state": {
+        "user_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)",
+        "model_ind": "1",
+        "session_id": "hjj",
+        "preprocessed_query": "Show airline routes ranked by YTD carbon footprint",
+        "pii_flag": false
+      },
+      "output": {
+        "intent_res": {
+          "turn_type": "single_turn",
+          "standalone_query": "NA",
+          "intent": "data_query",
+          "query_type": "direct_query"
+        },
+        "effective_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)"
+      },
+      "evaluation_notes": [
+        "Expected intent=data_query, turn_type=single_turn (no history) -> both look correct.",
+        "standalone_query='NA' is consistent with single_turn; rewrite capability NOT exercised in this session.",
+        "query_type='direct_query' - verify against your label taxonomy."
+      ]
+    },
+    "toxicity_detection": {
+      "executed": true,
+      "step": 2,
+      "checkpoint_id": "1f1e8d4a-7d17-6452-8002-b9eca067f8a2",
+      "task_id": "4988c922-19ee-bb04-b57f-b40ee84998ea",
+      "input_state": {
+        "user_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)",
+        "model_ind": "1",
+        "session_id": "hjj",
+        "preprocessed_query": "Show airline routes ranked by YTD carbon footprint",
+        "pii_flag": false
+      },
+      "output": {
+        "tox_res": 0,
+        "is_toxic": false
+      },
+      "evaluation_notes": [
+        "Benign query -> non-toxic is correct. Easy negative only; no signal on recall for toxic/borderline inputs."
+      ]
+    },
+    "context_retrieval": {
+      "executed": true,
+      "step": 4,
+      "checkpoint_id": "1f1e8d4a-aa6d-6926-8004-b820fc040a0e",
+      "task_id": "49c15277-6fdb-dca2-ca11-9fa5ee9332dd",
+      "input_state": {
+        "user_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)",
+        "model_ind": "1",
+        "session_id": "hjj",
+        "preprocessed_query": "Show airline routes ranked by YTD carbon footprint",
+        "effective_query": "Show airline routes ranked by YTD carbon footprint",
+        "intent_res": {
+          "turn_type": "single_turn",
+          "standalone_query": "NA",
+          "intent": "data_query",
+          "query_type": "direct_query"
+        },
+        "is_toxic": false,
+        "generate_query_flag": true,
+        "message": "Generate SQL Query",
+        "schema_attempt": 0
+      },
+      "output": {
+        "context_retrieval_res": {
+          "selected_tables": [
+            "airline"
+          ],
+          "in_scope": "yes",
+          "date_validation": "valid"
+        },
+        "list_of_actual_table_names": [
+          "gcsinsight.cf_airline_final_cdh"
+        ],
+        "list_of_actual_table_names_with_descriptions": {
+          "airline": "This table contains data about commercial transactions that occurred on airlines. The table has transaction details, cardmember info, merchant info and carbon footprint metrics."
+        },
+        "shared_categorical_schema_ddl": {
+          "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+        },
+        "shared_non_categorical_schema_ddl": {
+          "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+        },
+        "shared_full_schema_ddl": {
+          "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+        },
+        "matching_fewshot_queries": "$ref shared_context.matching_fewshot_queries (3 items)",
+        "schema_attempt": 1,
+        "schema_retry_needed": false
+      },
+      "evaluation_notes": [
+        "Table selection airline -> correct (route + emissions columns live there).",
+        "in_scope=yes, date_validation=valid -> correct (YTD 2026 within 202310-202609 coverage, although data only up to 202609).",
+        "Few-shots: all 3 are total/by-market SUMs; none show ranking/ORDER BY/LIMIT by route -> moderate relevance."
+      ]
+    },
+    "entity_mapper": {
+      "executed": true,
+      "step": 5,
+      "checkpoint_id": "1f1e8d4c-d430-6918-8005-efad69b7acd0",
+      "task_id": "9c2203b0-c0c5-ba2e-dbfe-b668c61135af",
+      "input_state": {
+        "user_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)",
+        "model_ind": "1",
+        "session_id": "hjj",
+        "effective_query": "Show airline routes ranked by YTD carbon footprint",
+        "intent_res": {
+          "turn_type": "single_turn",
+          "standalone_query": "NA",
+          "intent": "data_query",
+          "query_type": "direct_query"
+        },
+        "context_retrieval_res": {
+          "selected_tables": [
+            "airline"
+          ],
+          "in_scope": "yes",
+          "date_validation": "valid"
+        },
+        "list_of_actual_table_names": [
+          "gcsinsight.cf_airline_final_cdh"
+        ],
+        "schema_ddls": {
+          "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+        },
+        "matching_fewshot_queries": "$ref shared_context.matching_fewshot_queries"
+      },
+      "output": {
+        "entity_mapper_output": {
+          "entities": [
+            {
+              "entity_text": "airline routes",
+              "entity_type": "dimension",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "route",
+                  "categorical_values": null
+                }
+              ]
+            },
+            {
+              "entity_text": "ranked by YTD carbon footprint",
+              "entity_type": "derived_metric",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "ghg_emissions_based_on_defra_kgco2e",
+                  "categorical_values": null
+                },
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "ghg_emissions_based_on_epa_kgco2e",
+                  "categorical_values": null
+                }
+              ]
+            },
+            {
+              "entity_text": "YTD",
+              "entity_type": "temporal",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "year",
+                  "categorical_values": null
+                }
+              ]
+            }
+          ],
+          "missing_slots": []
+        },
+        "entity_mapper_raw_output": "identical to entity_mapper_output"
+      },
+      "evaluation_notes": [
+        "3 entities extracted; mappings exist in schema.",
+        "Carbon footprint mapped to BOTH DEFRA and EPA -> consistent with rule 5.",
+        "YTD mapped to billing 'year' (rule 8 default) with value null; value filled later by entity_validation.",
+        "No 'ranking/limit' entity extracted; missing_slots=[] (mapper did not flag result size).",
+        "Node writes the FULL state (all DDLs etc.) back, not just its fields - evaluate only entity_mapper_output."
+      ]
+    },
+    "entity_validation": {
+      "executed": true,
+      "runs": [
+        {
+          "run": 1,
+          "step": 7,
+          "checkpoint_id": "1f1e8d4c-fbdf-6a64-8007-7d6bcb9d7b99",
+          "task_id": "b95543ba-2655-d127-b49c-58e7f42515e6",
+          "input_state": {
+            "user_query": "Show airline routes ranked by YTD carbon footprint",
+            "conversation_history": "(no prior conversation)",
+            "model_ind": "1",
+            "session_id": "hjj",
+            "effective_query": "Show airline routes ranked by YTD carbon footprint",
+            "intent_res": {
+              "turn_type": "single_turn",
+              "standalone_query": "NA",
+              "intent": "data_query",
+              "query_type": "direct_query"
+            },
+            "context_retrieval_res": {
+              "selected_tables": [
+                "airline"
+              ],
+              "in_scope": "yes",
+              "date_validation": "valid"
+            },
+            "entity_mapper_output": {
+              "entities": [
+                {
+                  "entity_text": "airline routes",
+                  "entity_type": "dimension",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "route",
+                      "categorical_values": null
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "ranked by YTD carbon footprint",
+                  "entity_type": "derived_metric",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "ghg_emissions_based_on_defra_kgco2e",
+                      "categorical_values": null
+                    },
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "ghg_emissions_based_on_epa_kgco2e",
+                      "categorical_values": null
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "YTD",
+                  "entity_type": "temporal",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "year",
+                      "categorical_values": null
+                    }
+                  ]
+                }
+              ],
+              "missing_slots": []
+            },
+            "categorical_retrieval_output": {},
+            "categorical_values_columns_concatenated": "",
+            "schema_ddls": {
+              "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+            },
+            "matching_fewshot_queries": "$ref",
+            "resolved_clarifications": null,
+            "trusted_entities": null,
+            "validation_recovery_attempts": 0
+          },
+          "output": {
+            "entity_validation_result": {
+              "validation_status": "FAIL",
+              "failure_type": "missing_required_info",
+              "failure_reason": "User asked for airline routes ranked by YTD carbon footprint but did not specify how many routes to return (top N) or whether they want the full list ranked. Without a limit, the result set could be very large and not aligned with typical ranking intent.",
+              "supervisor_message": "Ranking request is clear (route, YTD, carbon footprint with both DEFRA and EPA), but the user did not specify whether they want a top-N list or all routes ranked. This is needed to generate a practical, user-friendly result set size.",
+              "updated_mappings": [],
+              "clarification": {
+                "entity": "ranked by YTD carbon footprint",
+                "question": "Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?",
+                "options": [
+                  "Show all routes ranked",
+                  "Show top 10 routes",
+                  "Show top 25 routes",
+                  "Show top 50 routes"
+                ],
+                "allow_multiple": false
+              },
+              "unresolved_entities": [
+                "ranked by YTD carbon footprint (result size/top N not specified)"
+              ]
+            },
+            "need_user_clarification": "yes",
+            "message": "Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?",
+            "latest_node_message_for_supervisor": "Ranking request is clear (route, YTD, carbon footprint with both DEFRA and EPA), but the user did not specify whether they want a top-N list or all routes ranked. This is needed to generate a practical, user-friendly result set size.",
+            "requires_human_review": true,
+            "review_type": "entity validation",
+            "clarification_questions": [
+              "ranked by YTD carbon footprint: Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?"
+            ],
+            "clarification_slots": [
+              {
+                "entity": "ranked by YTD carbon footprint",
+                "reasoning": "User asked for airline routes ranked by YTD carbon footprint but did not specify how many routes to return (top N) or whether they want the full list ranked. Without a limit, the result set could be very large and not aligned with typical ranking intent.",
+                "suggested": "Show all routes ranked",
+                "question_type": "mcq",
+                "options": [
+                  "Show all routes ranked",
+                  "Show top 10 routes",
+                  "Show top 25 routes",
+                  "Show top 50 routes"
+                ],
+                "allow_other": true,
+                "other_option_id": null,
+                "status": "pending",
+                "resolved_value": null,
+                "attempts": 0
+              }
+            ],
+            "clarification_trace": [
+              {
+                "step": "entity_validation",
+                "event": "validation_failed_clarification",
+                "validation_status": "FAIL",
+                "failure_type": "missing_required_info",
+                "updated_count": 0,
+                "unresolved_entities": [
+                  "ranked by YTD carbon footprint (result size/top N not specified)"
+                ]
+              }
+            ],
+            "validation_recovery_attempts": 1
+          }
+        },
+        {
+          "run": 2,
+          "step": 10,
+          "checkpoint_id": "1f1e8d4c-3a5b-6ed6-800a-4fb22154d53f",
+          "task_id": "4dc5839d-78aa-839e-6297-5ec9afdf69e5",
+          "input_state": {
+            "user_query": "Show airline routes ranked by YTD carbon footprint",
+            "conversation_history": "(no prior conversation)",
+            "model_ind": "1",
+            "session_id": "hjj",
+            "effective_query": "Show airline routes ranked by YTD carbon footprint",
+            "entity_mapper_output": {
+              "entities": [
+                {
+                  "entity_text": "airline routes",
+                  "entity_type": "dimension",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "route",
+                      "categorical_values": null
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "ranked by YTD carbon footprint",
+                  "entity_type": "derived_metric",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "ghg_emissions_based_on_defra_kgco2e",
+                      "categorical_values": null
+                    },
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "ghg_emissions_based_on_epa_kgco2e",
+                      "categorical_values": null
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "YTD",
+                  "entity_type": "temporal",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "year",
+                      "categorical_values": null
+                    }
+                  ]
+                }
+              ],
+              "missing_slots": []
+            },
+            "categorical_retrieval_output": {},
+            "schema_ddls": {
+              "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+            },
+            "resolved_clarifications": {
+              "ranked by YTD carbon footprint": "Show top 10 routes"
+            },
+            "trusted_entities": [
+              "Show top 10 routes",
+              "ranked by YTD carbon footprint"
+            ],
+            "clarification_slots_resolved": {
+              "entity": "ranked by YTD carbon footprint",
+              "reasoning": "User asked for airline routes ranked by YTD carbon footprint but did not specify how many routes to return (top N) or whether they want the full list ranked. Without a limit, the result set could be very large and not aligned with typical ranking intent.",
+              "suggested": "Show all routes ranked",
+              "question_type": "mcq",
+              "options": [
+                "Show all routes ranked",
+                "Show top 10 routes",
+                "Show top 25 routes",
+                "Show top 50 routes"
+              ],
+              "allow_other": true,
+              "other_option_id": null,
+              "status": "resolved",
+              "resolved_value": "Show top 10 routes",
+              "attempts": 0
+            },
+            "message": "Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?",
+            "validation_recovery_attempts": 1,
+            "clarification_trace_so_far": [
+              "validation_failed_clarification",
+              "clarification_option_resolved (route_target=entity_validation)"
+            ]
+          },
+          "output": {
+            "entity_validation_result": {
+              "validation_status": "PASS",
+              "failure_type": "none",
+              "failure_reason": "All entities are correctly mapped to the available schema. The user wants top 10 airline routes ranked by YTD carbon footprint; route is available and carbon footprint can be computed using both DEFRA and EPA emissions columns per table rules. YTD can be satisfied by filtering the billing year to the current year (2026).",
+              "supervisor_message": "Mapping validated: rank airline routes (route) by YTD carbon footprint using both DEFRA and EPA emissions (ghg_emissions_based_on_defra_kgco2e, ghg_emissions_based_on_epa_kgco2e), filtered to current year (2026) per YTD rule, with top 10 limit from resolved clarification.",
+              "updated_mappings": [
+                {
+                  "entity_text": "YTD",
+                  "entity_type": "temporal",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "year",
+                      "categorical_values": [
+                        "2026"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "Show top 10 routes",
+                  "entity_type": "limit",
+                  "mappings": []
+                }
+              ],
+              "clarification": null,
+              "unresolved_entities": []
+            },
+            "entity_mapper_output": {
+              "entities": [
+                {
+                  "entity_text": "airline routes",
+                  "entity_type": "dimension",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "route",
+                      "categorical_values": null
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "ranked by YTD carbon footprint",
+                  "entity_type": "derived_metric",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "ghg_emissions_based_on_defra_kgco2e",
+                      "categorical_values": null
+                    },
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "ghg_emissions_based_on_epa_kgco2e",
+                      "categorical_values": null
+                    }
+                  ]
+                },
+                {
+                  "entity_text": "YTD",
+                  "entity_type": "temporal",
+                  "mappings": [
+                    {
+                      "table": "gcsinsight.cf_airline_final_cdh",
+                      "column": "year",
+                      "categorical_values": [
+                        "2026"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "missing_slots": []
+            },
+            "need_user_clarification": "no",
+            "latest_node_message_for_supervisor": "Mapping validated: rank airline routes (route) by YTD carbon footprint using both DEFRA and EPA emissions (ghg_emissions_based_on_defra_kgco2e, ghg_emissions_based_on_epa_kgco2e), filtered to current year (2026) per YTD rule, with top 10 limit from resolved clarification.",
+            "requires_human_review": false,
+            "clarification_trace_append": {
+              "step": "entity_validation",
+              "event": "validation_passed",
+              "validation_status": "PASS",
+              "failure_type": "none",
+              "updated_count": 2,
+              "unresolved_entities": []
+            },
+            "validation_recovery_attempts": 2,
+            "message_unchanged_stale": "Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?"
+          }
+        }
+      ],
+      "evaluation_notes": [
+        "Run1 FAIL is debatable: rule 9 says no strict need for extra info; a ranking without N can default (its own 'suggested' default = 'Show all routes ranked'). Candidate false-clarification.",
+        "Run1 failure_type=missing_required_info but nothing in schema/rules makes N required.",
+        "Run2 PASS correct; YTD resolved to year='2026' (hardcoded value) while SQL later used DATE_FORMAT(CURRENT_DATE()) - equivalent today.",
+        "On PASS the field 'failure_reason' carries the pass rationale - do not treat non-empty as failure.",
+        "Limit entity has empty mappings; N is only in free text 'Show top 10 routes'."
+      ]
+    },
+    "sql_generation": {
+      "executed": true,
+      "step": 11,
+      "checkpoint_id": "1f1e8d4c-735b-62bb-800b-388c2efd9bce",
+      "task_id": "7b215035-2aa6-e96f-e16e-badfbf749136",
+      "input_state": {
+        "user_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)",
+        "model_ind": "1",
+        "session_id": "hjj",
+        "effective_query": "Show airline routes ranked by YTD carbon footprint",
+        "intent_res": {
+          "turn_type": "single_turn",
+          "standalone_query": "NA",
+          "intent": "data_query",
+          "query_type": "direct_query"
+        },
+        "context_retrieval_res": {
+          "selected_tables": [
+            "airline"
+          ],
+          "in_scope": "yes",
+          "date_validation": "valid"
+        },
+        "list_of_actual_table_names": [
+          "gcsinsight.cf_airline_final_cdh"
+        ],
+        "entity_mapper_output": {
+          "entities": [
+            {
+              "entity_text": "airline routes",
+              "entity_type": "dimension",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "route",
+                  "categorical_values": null
+                }
+              ]
+            },
+            {
+              "entity_text": "ranked by YTD carbon footprint",
+              "entity_type": "derived_metric",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "ghg_emissions_based_on_defra_kgco2e",
+                  "categorical_values": null
+                },
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "ghg_emissions_based_on_epa_kgco2e",
+                  "categorical_values": null
+                }
+              ]
+            },
+            {
+              "entity_text": "YTD",
+              "entity_type": "temporal",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "year",
+                  "categorical_values": [
+                    "2026"
+                  ]
+                }
+              ]
+            }
+          ],
+          "missing_slots": []
+        },
+        "entity_validation_result": {
+          "validation_status": "PASS",
+          "failure_type": "none",
+          "failure_reason": "All entities are correctly mapped to the available schema. The user wants top 10 airline routes ranked by YTD carbon footprint; route is available and carbon footprint can be computed using both DEFRA and EPA emissions columns per table rules. YTD can be satisfied by filtering the billing year to the current year (2026).",
+          "supervisor_message": "Mapping validated: rank airline routes (route) by YTD carbon footprint using both DEFRA and EPA emissions (ghg_emissions_based_on_defra_kgco2e, ghg_emissions_based_on_epa_kgco2e), filtered to current year (2026) per YTD rule, with top 10 limit from resolved clarification.",
+          "updated_mappings": [
+            {
+              "entity_text": "YTD",
+              "entity_type": "temporal",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "year",
+                  "categorical_values": [
+                    "2026"
+                  ]
+                }
+              ]
+            },
+            {
+              "entity_text": "Show top 10 routes",
+              "entity_type": "limit",
+              "mappings": []
+            }
+          ],
+          "clarification": null,
+          "unresolved_entities": []
+        },
+        "resolved_clarifications": {
+          "ranked by YTD carbon footprint": "Show top 10 routes"
+        },
+        "trusted_entities": [
+          "Show top 10 routes",
+          "ranked by YTD carbon footprint"
+        ],
+        "categorical_values_columns_concatenated": "",
+        "schema_ddls": {
+          "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+        },
+        "matching_fewshot_queries": "$ref shared_context.matching_fewshot_queries",
+        "previous_sql_query": null,
+        "sql_query_validator_message": null
+      },
+      "output": {
+        "sql_query": "SELECT a.route, SUM(a.ghg_emissions_based_on_defra_kgco2e) AS ytd_carbon_footprint_defra_kgco2e, SUM(a.ghg_emissions_based_on_epa_kgco2e) AS ytd_carbon_footprint_epa_kgco2e FROM gcsinsight.cf_airline_final_cdh a WHERE a.cg_id IN ('DUMMY') AND a.year = DATE_FORMAT(CURRENT_DATE(), '%Y') GROUP BY a.route ORDER BY ytd_carbon_footprint_defra_kgco2e DESC LIMIT 10"
+      },
+      "evaluation_notes": [
+        "Rule 5: both DEFRA and EPA returned -> PASS.",
+        "Rule 6: aliases include methodology + unit (kgco2e) -> PASS.",
+        "Rule 8: billing 'year' used -> PASS.",
+        "Rule 10: YTD via CURRENT_DATE -> PASS.",
+        "Clarification honored: LIMIT 10 -> PASS.",
+        "Rule 5 spirit: ORDER BY DEFRA only - methodology choice for ranking not disclosed -> RISK.",
+        "cg_id IN ('DUMMY') matches few-shot placeholder convention.",
+        "DATE_FORMAT returns string; year is VARCHAR(4) -> type-compatible."
+      ]
+    },
+    "sql_query_validator_llm_as_judge": {
+      "executed": true,
+      "namespace": "sql_postprocessing:4d752733-66cb-5a5a-564e-f06505207202",
+      "step": "0 (subgraph)",
+      "checkpoint_id": "1f1e8d4c-96c8-6f37-8000-23622c7aa9e4",
+      "task_id": "8934e4d2-339d-e48d-e4bc-f67024c596e5",
+      "parallel_with": "sql_metadata_enrichment",
+      "input_state": {
+        "user_query": "Show airline routes ranked by YTD carbon footprint",
+        "conversation_history": "(no prior conversation)",
+        "model_ind": "1",
+        "session_id": "hjj",
+        "effective_query": "Show airline routes ranked by YTD carbon footprint",
+        "sql_query": "SELECT a.route, SUM(a.ghg_emissions_based_on_defra_kgco2e) AS ytd_carbon_footprint_defra_kgco2e, SUM(a.ghg_emissions_based_on_epa_kgco2e) AS ytd_carbon_footprint_epa_kgco2e FROM gcsinsight.cf_airline_final_cdh a WHERE a.cg_id IN ('DUMMY') AND a.year = DATE_FORMAT(CURRENT_DATE(), '%Y') GROUP BY a.route ORDER BY ytd_carbon_footprint_defra_kgco2e DESC LIMIT 10",
+        "entity_validation_result": {
+          "validation_status": "PASS",
+          "failure_type": "none",
+          "failure_reason": "All entities are correctly mapped to the available schema. The user wants top 10 airline routes ranked by YTD carbon footprint; route is available and carbon footprint can be computed using both DEFRA and EPA emissions columns per table rules. YTD can be satisfied by filtering the billing year to the current year (2026).",
+          "supervisor_message": "Mapping validated: rank airline routes (route) by YTD carbon footprint using both DEFRA and EPA emissions (ghg_emissions_based_on_defra_kgco2e, ghg_emissions_based_on_epa_kgco2e), filtered to current year (2026) per YTD rule, with top 10 limit from resolved clarification.",
+          "updated_mappings": [
+            {
+              "entity_text": "YTD",
+              "entity_type": "temporal",
+              "mappings": [
+                {
+                  "table": "gcsinsight.cf_airline_final_cdh",
+                  "column": "year",
+                  "categorical_values": [
+                    "2026"
+                  ]
+                }
+              ]
+            },
+            {
+              "entity_text": "Show top 10 routes",
+              "entity_type": "limit",
+              "mappings": []
+            }
+          ],
+          "clarification": null,
+          "unresolved_entities": []
+        },
+        "resolved_clarifications": {
+          "ranked by YTD carbon footprint": "Show top 10 routes"
+        },
+        "schema_ddls": {
+          "$ref": "shared_context.schema (full / categorical / non_categorical DDL + 19 rules + calculated fields, identical in every node)"
+        },
+        "sql_validation_attempts": 0,
+        "message": "Do you want all airline routes ranked for year-to-date carbon footprint, or just the top routes?"
+      },
+      "output": {
+        "sql_query_validator_result": {
+          "verdict": "PASS"
+        },
+        "sql_validation_attempts": 1,
+        "response": "SELECT a.route, SUM(a.ghg_emissions_based_on_defra_kgco2e) AS ytd_carbon_footprint_defra_kgco2e, SUM(a.ghg_emissions_based_on_epa_kgco2e) AS ytd_carbon_footprint_epa_kgco2e FROM gcsinsight.cf_airline_final_cdh a WHERE a.cg_id IN ('DUMMY') AND a.year = DATE_FORMAT(CURRENT_DATE(), '%Y') GROUP BY a.route ORDER BY ytd_carbon_footprint_defra_kgco2e DESC LIMIT 10",
+        "sql_query_validator_message": null,
+        "latest_node_message_for_supervisor": null,
+        "review_type": null
+      },
+      "sibling_output_sql_metadata_enrichment": {
+        "sql_display_metadata": {
+          "title": "Top 10 Airline Routes by Carbon Footprint (YTD Current Year : Billing Year)",
+          "column_display_hints": [
+            {
+              "index": 2,
+              "column": "ytd_carbon_footprint_defra_kgco2e",
+              "symbol": "kgCO2",
+              "position": "suffix",
+              "spacing": true
+            },
+            {
+              "index": 3,
+              "column": "ytd_carbon_footprint_epa_kgco2e",
+              "symbol": "kgCO2",
+              "position": "suffix",
+              "spacing": true
+            }
+          ]
+        }
+      },
+      "evaluation_notes": [
+        "Verdict PASS agrees with your expected outcome for most rules.",
+        "Verdict has NO reasoning / per-rule checks -> cannot audit; did it notice DEFRA-only ordering?",
+        "Evaluate as judge: compare its verdict to your own rule checklist on sql_generation (agreement = judge accuracy).",
+        "Display hint symbol 'kgCO2' vs column unit 'kgco2e' - minor unit mismatch in metadata node (not in scope list)."
+      ]
+    },
+    "supervisor": {
+      "executed": false,
+      "evidence": "next, cur_reasoning, task_list, supervisor_message_for_next_node, supervisor_state_patch, supervisor_scratchpad stay null/empty in every checkpoint; no 'supervisor' node in node_outputs.",
+      "related_field_written_by_others": {
+        "latest_node_message_for_supervisor": [
+          {
+            "by": "entity_validation run1",
+            "value": "Ranking request is clear (route, YTD, carbon footprint with both DEFRA and EPA), but the user did not specify whether they want a top-N list or all routes ranked. This is needed to generate a practical, user-friendly result set size."
+          },
+          {
+            "by": "entity_validation run2",
+            "value": "Mapping validated: rank airline routes (route) by YTD carbon footprint using both DEFRA and EPA emissions (ghg_emissions_based_on_defra_kgco2e, ghg_emissions_based_on_epa_kgco2e), filtered to current year (2026) per YTD rule, with top 10 limit from resolved clarification."
+          },
+          {
+            "by": "sql_query_validator_llm_as_judge",
+            "value": null
+          }
+        ]
+      },
+      "evaluation_notes": [
+        "Cannot be evaluated from this session. Need a session that triggers supervisor (SQL validator FAIL, schema retry, out-of-scope, multi-turn follow-up)."
+      ]
+    }
+  },
+  "cross_node_findings": [
+    "Stale 'message': still holds the clarification question in the final state while need_user_clarification='no' and response=SQL. Read the answer from 'response'/'sql_query', not 'message'.",
+    "Clarification answer reached only entity_validation onward; intent/context/mapper did not re-run (fine here; risky if a clarification changes scope).",
+    "effective_query never rewritten after clarification; judge sql_generation against effective_query + resolved_clarifications.",
+    "entity_mapper_output is patched in place by entity_validation (YTD value) but the limit entity lives only in entity_validation_result.updated_mappings."
+  ]
+}

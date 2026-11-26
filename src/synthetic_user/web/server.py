@@ -33,6 +33,7 @@ from synthetic_user.adapters.http_sse import (
     aiohttp_sse_transport,
 )
 from synthetic_user.adapters.mock_llm import MockLLMAdapter
+from synthetic_user.adapters.node_trace import NodeTraceClient
 from synthetic_user.adapters.registry import create_adapter
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import (
@@ -49,6 +50,7 @@ from synthetic_user.llm.tracing import TracingLLMClient
 from synthetic_user.metrics.catalog import builtin_definitions, category_labels
 from synthetic_user.models.execution import ContextSourceMode
 from synthetic_user.models.metrics import EvidenceKind
+from synthetic_user.models.node_eval import NodeCatalog
 from synthetic_user.models.persona import ComplexityPreference
 from synthetic_user.models.question import MAX_DELIVERABLES, QuestionComplexity
 from synthetic_user.models.reference import (
@@ -250,6 +252,15 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="product_description.yaml"'},
         )
 
+    @app.get("/api/node-template", response_class=PlainTextResponse)
+    async def node_template() -> PlainTextResponse:
+        """A filled example of the node information (Insights NL2SQL agent, D266)."""
+        return PlainTextResponse(
+            (STATIC_DIR / "node_template.yaml").read_text(encoding="utf-8"),
+            media_type="application/x-yaml",
+            headers={"Content-Disposition": 'attachment; filename="node_catalog.yaml"'},
+        )
+
     @app.get("/api/reference-template/{kind}", response_class=PlainTextResponse)
     async def reference_template(kind: ReferenceKind) -> PlainTextResponse:
         path = STATIC_DIR / f"reference_template_{kind.value}.yaml"
@@ -384,6 +395,70 @@ def create_app(
             state, text=guidance_text, upload=upload, remove=remove
         )
         return {"state": state.model_dump(mode="json"), **workspace.results(run_id)}
+
+    # --- node-level evaluation + RCA (D266) ---------------------------------------------
+
+    def node_pipeline(run_id: str, state: Any) -> SyntheticUserPipeline:
+        run_settings = _settings_for_question_complexity(settings, state.question_complexity)
+        return SyntheticUserPipeline(
+            run_settings,
+            TracingLLMClient.wrap(create_llm_client(run_settings)),
+            UnavailableAdapter(),
+            store,
+            logger=get_run_logger("synthetic_user.web", run_id),
+        )
+
+    def node_catalog_for(run_id: str, state: Any) -> NodeCatalog:
+        catalog = workspace.node_catalog(run_id)
+        if not state.node_evaluation or catalog is None:
+            raise ConfigError("Turn on node-level evaluation and save the node information first")
+        return catalog
+
+    @app.post("/api/runs/{run_id}/nodes")
+    async def save_node_settings(
+        run_id: str,
+        enabled: Annotated[bool, Form()] = False,
+        node_text: Annotated[str, Form()] = "",
+        node_file: Annotated[UploadFile | None, File()] = None,
+    ) -> dict[str, Any]:
+        """Turn node-level evaluation on / off and save the node information (validated)."""
+        state = workspace.state(check_run_id(run_id))
+        text = (await node_file.read()).decode("utf-8-sig") if node_file else node_text
+        state = workspace.save_node_settings(state, enabled=enabled, text=text)
+        return {"state": state.model_dump(mode="json"), **workspace.results(run_id)}
+
+    @app.post("/api/runs/{run_id}/node-evaluation")
+    async def run_node_evaluation(run_id: str) -> dict[str, Any]:
+        """(Re-)run node-level evaluation of an evaluated run; answer results are unchanged."""
+        state = workspace.state(check_run_id(run_id))
+        catalog = node_catalog_for(run_id, state)
+        report = await node_pipeline(run_id, state).evaluate_nodes(
+            run_id,
+            workspace.load_inputs(run_id),
+            catalog,
+            NodeTraceClient(catalog.trace_api, transport),
+        )
+        return {
+            "state": state.model_dump(mode="json"),
+            "detail": {"questions": len(report.questions)},
+            **workspace.results(run_id),
+        }
+
+    @app.post("/api/runs/{run_id}/rca")
+    async def run_rca(run_id: str) -> dict[str, Any]:
+        """Root-cause analysis of the run's failed questions from their raw session logs."""
+        state = workspace.state(check_run_id(run_id))
+        catalog = node_catalog_for(run_id, state)
+        if catalog.trace_api.raw_url is None:
+            raise ConfigError("The node information has no trace_api.raw_url (raw session log)")
+        report = await node_pipeline(run_id, state).analyse_failures(
+            run_id, catalog, NodeTraceClient(catalog.trace_api, transport)
+        )
+        return {
+            "state": state.model_dump(mode="json"),
+            "detail": {"analysed": len(report.results)},
+            **workspace.results(run_id),
+        }
 
     @app.delete("/api/runs/{run_id}/evaluation/lock")
     async def unlock_evaluation(run_id: str) -> dict[str, Any]:
@@ -577,6 +652,13 @@ def create_app(
                 "accuracy": evaluate_step.kpis.accuracy,
                 "task_success_rate": evaluate_step.kpis.task_success_rate,
             }
+            node_catalog = workspace.node_catalog(run_id) if state.node_evaluation else None
+            if node_catalog is not None:  # optional (D266): only when the run turned it on
+                workspace.mark_done(state, step)  # the answer evaluation is complete already
+                node_report = await pipeline.evaluate_nodes(
+                    run_id, inputs, node_catalog, NodeTraceClient(node_catalog.trace_api, transport)
+                )
+                detail["node_evaluation_questions"] = len(node_report.questions)
 
         state = workspace.mark_done(state, step)
         return {

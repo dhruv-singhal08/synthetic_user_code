@@ -18,7 +18,7 @@ const state = {
   config: null, samples: {}, personaSource: "sample", useReference: false, instructionsSource: "none", uploads: {},
   questionComplexity: "", selectedMetrics: new Set(), contextSource: "response_field", removeSavedWorkbook: false,
   runId: null, run: null, rows: [], scenarios: [], packs: [], evaluations: [], executions: [], kpis: null, issues: null,
-  questions: [], metricConfig: null, metricIds: [],
+  questions: [], metricConfig: null, metricIds: [], nodeReport: null, rca: null, nodeCatalogText: null,
   filter: "all", filterIds: null, filterLabel: "", search: "", allColumns: false, breakdownBy: "by_task_type", busy: false,
   contractSource: "upload", contractFile: null, recent: [],
 };
@@ -436,6 +436,191 @@ async function reevaluate() {
   if (ok) { toast("Re-evaluation complete"); showView("report"); }
 }
 
+// --- node-level evaluation + RCA (D266) -------------------------------------------------------
+function nodeOn() { return Boolean(state.run && state.run.node_evaluation); }
+
+function fillNodeSettings() {
+  $("#node-enabled").checked = nodeOn();
+  $("#node-text").value = state.nodeCatalogText || "";
+  $("#node-file").value = "";
+}
+
+function renderNodeSettings() {
+  const on = $("#node-enabled").checked;
+  $("#node-enabled-label").textContent = on ? "On" : "Off";
+  $("#node-body").classList.toggle("hidden", !on);
+  const given = $("#node-text").value.trim() || $("#node-file").files.length;
+  $("#save-nodes").disabled = !state.runId || state.busy || !given;
+  const canRun = nodeOn() && Boolean(state.nodeCatalogText) && done().has("evaluate");
+  $("#run-nodes").classList.toggle("hidden", !canRun);
+  $("#run-nodes").disabled = state.busy;
+  const r = state.nodeReport;
+  $("#node-status").textContent = !state.runId ? "Start the run first; node information is saved per run."
+    : !nodeOn() ? (state.nodeCatalogText ? "Off · node information saved (kept for later)." : "Off.")
+      : r ? `On · last node evaluation ${new Date(r.created_at).toLocaleString()} · ${r.questions.length} question(s)`
+        : done().has("evaluate") ? "On · press Run node evaluation (the next Evaluate step also runs it)." : "On · runs automatically after the Evaluate step.";
+}
+
+async function postNodes(enabled) {
+  const form = new FormData();
+  form.append("enabled", enabled ? "true" : "false");
+  const file = $("#node-file").files[0];
+  if (enabled && file) form.append("node_file", file);
+  else if (enabled) form.append("node_text", $("#node-text").value);
+  applyRun(await api(`/api/runs/${encodeURIComponent(state.runId)}/nodes`, { method: "POST", body: form }));
+}
+
+async function saveNodes(enabled) {
+  await withBusy("Saving node information", async () => {
+    await postNodes(enabled);
+    log(enabled ? "Node-level evaluation on; node information saved" : "Node-level evaluation off");
+    toast(enabled ? "Node information saved" : "Node-level evaluation turned off");
+  });
+}
+
+function toggleNodes() {
+  renderNodeSettings();
+  // Turning it off is saved at once (the node information is kept); on needs the information.
+  if (!$("#node-enabled").checked && nodeOn() && state.runId) saveNodes(false);
+}
+
+async function runNodeEvaluation({ stay = false } = {}) {
+  await withBusy("Node evaluation", async () => {
+    applyRun(await api(`/api/runs/${encodeURIComponent(state.runId)}/node-evaluation`, { method: "POST" }));
+    toast("Node evaluation complete");
+    if (!stay) showView("report");
+  });
+}
+
+// Run page cards 5 and 6 (optional): frozen, with the reason, until they can run.
+function updateExtraSteps() {
+  const evaluated = done().has("evaluate");
+  const configured = nodeOn() && Boolean(state.nodeCatalogText);
+  const r = state.nodeReport;
+  const traced = r ? r.questions.filter((q) => q.trace_status === "ok").length : 0;
+  const rca = state.rca;
+  const analysed = rca ? rca.results.filter((x) => x.status === "analysed").length : 0;
+  const cards = [
+    ["nodes", r, r ? `${traced} of ${plural(r.questions.length, "question")} traced` : ""],
+    ["rca", rca, rca ? `${analysed} of ${plural(rca.results.length, "failed question")} analysed` : ""],
+  ];
+  for (const [key, result, summary] of cards) {
+    const node = $(`.step[data-extra="${key}"]`);
+    const ready = Boolean(state.runId) && evaluated && configured;
+    const btn = $(".step-btn", node);
+    btn.disabled = !ready || state.busy;
+    btn.textContent = result ? "Re-run" : "Run";
+    btn.classList.toggle("btn-primary", ready && !result);
+    node.classList.toggle("done", Boolean(result));
+    node.classList.toggle("ready", ready && !result);
+    const why = !configured ? "Turn on Node-level evaluation in the Evaluation tab and save the node information."
+      : !evaluated ? "Available after the Evaluate step." : "";
+    const status = !configured ? ["Off"] : result ? [icon("check"), "Done"] : [ready ? "Ready" : "Pending"];
+    $(".step-status", node).replaceChildren(...status);
+    $(".step-result", node).textContent = result && !configured ? `${summary} · turn it on again to re-run` : result ? summary : why;
+    $(".step-dot", node).textContent = result ? "" : key === "nodes" ? "5" : "6";
+    if (result) $(".step-dot", node).append(icon("check"));
+  }
+}
+
+async function runRca() {
+  await withBusy("Root-cause analysis", async () => {
+    applyRun(await api(`/api/runs/${encodeURIComponent(state.runId)}/rca`, { method: "POST" }));
+    toast(`Root-cause analysis complete (${state.rca ? state.rca.results.length : 0} question(s))`);
+  });
+}
+
+function scoreText(value) { return value == null ? "—" : pct(value); }
+
+function renderNodes() {
+  const r = state.nodeReport;
+  $("#nodes-block").classList.toggle("hidden", !(state.kpis && (r || nodeOn())));
+  if (!r) {
+    $("#nodes-sub").replaceChildren(el("span", { text: nodeOn() ? "Not run yet: press Run node evaluation in the Evaluation tab." : "" }));
+    $("#nodes-table thead").replaceChildren(); $("#nodes-table tbody").replaceChildren();
+    return;
+  }
+  const traced = r.questions.filter((q) => q.trace_status === "ok").length;
+  const missing = r.questions.length - traced;
+  const agreement = Object.entries(r.verdict_agreement || {}).map(([node, c]) =>
+    `${node}: agrees ${(c.agree_pass || 0) + (c.agree_fail || 0)} · false pass ${c.false_pass || 0} · false fail ${c.false_fail || 0}`);
+  $("#nodes-sub").replaceChildren(...[
+    el("b", { text: `${traced} of ${plural(r.questions.length, "question")} traced` }),
+    missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace` }) : null,
+    ...agreement.map((t) => el("span", { text: `Verdict agreement with the answer evaluation · ${t}` })),
+  ].filter(Boolean));
+  const head = ["Node", "Pass rate", "Mean score", "Runs scored", "Own failures", "Inherited", "Inconclusive", "Did not run", "First failure"];
+  $("#nodes-table thead").replaceChildren(el("tr", {}, head.map((h) => el("th", { text: h }))));
+  $("#nodes-table tbody").replaceChildren(...r.nodes.map((n) => {
+    const failing = r.questions.filter((q) => q.runs.some((x) => x.node === n.node && x.score != null && x.score < 1 && !x.inherited)).map((q) => q.question_id);
+    const name = failing.length ? el("button", { class: "link-btn", type: "button", title: "Show the questions where this node failed", text: n.name }) : el("span", { text: n.name });
+    if (failing.length) name.addEventListener("click", () => filterToQuestions(failing, `${n.name} failed`));
+    return el("tr", {}, el("td", {}, name, el("div", { class: "issue-bug-meta", text: n.node })),
+      el("td", { text: scoreText(n.pass_rate) }), el("td", { text: n.mean_score == null ? "—" : n.mean_score.toFixed(2) }),
+      el("td", { text: String(n.runs_scored) }), el("td", { text: String(n.failed_own) }), el("td", { text: String(n.inherited) }),
+      el("td", { text: String(n.inconclusive) }), el("td", { text: String(n.questions_not_run) }), el("td", { text: String(n.first_failure) }));
+  }));
+}
+
+function renderRca() {
+  const report = state.rca;
+  const canRun = nodeOn() && Boolean(state.nodeCatalogText) && done().has("evaluate");
+  $("#rca-block").classList.toggle("hidden", !(state.kpis && (report || canRun)));
+  const button = el("button", { class: "btn btn-sm btn-primary", type: "button", text: report ? "Run RCA again" : "Run RCA on failed questions" });
+  button.disabled = state.busy || !canRun;
+  button.addEventListener("click", runRca);
+  if (!report) {
+    $("#rca-sub").replaceChildren(el("span", { text: "Analyses each failed, unanswered or errored question from its raw session log." }), button);
+    $("#rca").replaceChildren();
+    return;
+  }
+  const analysed = report.results.filter((x) => x.status === "analysed");
+  const byNode = {};
+  for (const x of analysed) byNode[x.root_cause_node] = (byNode[x.root_cause_node] || 0) + 1;
+  const top = Object.entries(byNode).sort((a, b) => b[1] - a[1]).map(([n, c]) => `${n} ${c}`).join(" · ");
+  const failedCount = report.results.length - analysed.length;
+  $("#rca-sub").replaceChildren(...[el("b", { text: `${analysed.length} of ${plural(report.results.length, "failed question")} analysed` }),
+    top ? el("span", { text: `Root cause by node: ${top}` }) : null,
+    failedCount ? el("span", { class: "issues-warn", text: `${failedCount} could not be analysed` }) : null, button].filter(Boolean));
+  if (!report.results.length) { $("#rca").replaceChildren(el("div", { class: "empty-card", text: "No failed questions to analyse." })); return; }
+  $("#rca").replaceChildren(...report.results.map(rcaCard));
+}
+
+function rcaCard(x) {
+  const row = state.rows.find((r) => r.question_id === x.question_id);
+  const open = el("button", { class: "link-btn", type: "button", text: `Open ${x.question_id}` });
+  if (row) open.addEventListener("click", () => openDrawer(row));
+  if (x.status !== "analysed") {
+    return el("div", { class: "issue sev-low" }, el("div", { class: "issue-head" }, el("span", { class: "issue-id", text: x.question_id }), pill("not analysed", "neutral")),
+      el("div", { class: "issue-action", text: x.note || "" }), open);
+  }
+  const sev = x.owner === "product" ? "high" : "medium";
+  return el("div", { class: `issue sev-${sev}` },
+    el("div", { class: "issue-head" }, el("span", { class: "issue-id", text: `${x.question_id} · ${human(x.failure_type)}` }),
+      el("span", { class: "issue-pills" }, pill(`root: ${x.root_cause_node}`, "blue"), pill(human(x.owner), x.owner === "evaluator" ? "neutral" : "fail"), pill(`${x.confidence} confidence`, "neutral"))),
+    el("div", { class: "issue-title", text: x.root_cause }),
+    el("ol", { class: "issue-examples" }, x.causal_chain.map((step) => el("li", {}, el("b", { text: `${step.node}${step.run ? `#${step.run}` : ""}: ` }), `${step.what_happened} `, el("q", { text: step.evidence })))),
+    el("div", { class: "issue-action" }, el("b", { text: "Fix: " }), x.recommended_fix),
+    x.log_cut ? el("div", { class: "issue-foot issues-warn", text: x.note || "The session log was cut to fit." }) : null,
+    open);
+}
+
+function nodeSections(questionId) {
+  const out = [];
+  const q = state.nodeReport && state.nodeReport.questions.find((x) => x.question_id === questionId);
+  if (q) {
+    const body = q.trace_status !== "ok" ? [callout("warn", "No node trace.", q.trace_note || "")]
+      : [kvList([["First failing node", q.first_failing_node || "none"], ["Did not run", q.not_run.join(", ") || "—"], ...(q.judge_note ? [["Node Judge", q.judge_note]] : [])]),
+        ...q.runs.map((r) => el("details", { class: "raw" },
+          el("summary", { text: `${r.node}#${r.run} · ${r.score == null ? human(r.status) : `score ${r.score}`}${r.inherited ? " (inherited)" : ""} · ${r.reason}` }),
+          el("ul", {}, r.checks.map((c) => el("li", { text: `[${c.source}] ${c.check}: ${c.outcome} - ${c.detail}${c.evidence ? ` (“${c.evidence}”)` : ""}` })))))];
+    out.push(section("Node evaluation", ...body));
+  }
+  const rca = state.rca && state.rca.results.find((x) => x.question_id === questionId);
+  if (rca) out.push(section("Root-cause analysis", rcaCard(rca)));
+  return out;
+}
+
 // Metrics whose evidence is retrieved context: the connection page then asks for its source.
 function needsContext() {
   if (state.metricConfig) return state.metricConfig.definitions.some((d) => (d.required_execution_evidence || []).some((k) => ["retrieved_context", "ranked_context", "citations", "grounding_evidence"].includes(k)));
@@ -446,6 +631,7 @@ function needsContext() {
 function renderEvaluation() {
   if (!state.config) return;
   renderGuidance();
+  renderNodeSettings();
   const frozen = frozenSelection();
   const chosen = new Set(frozen ? frozen.selected_metrics : [...state.selectedMetrics]);
   const labels = state.config.metric_categories || {};
@@ -739,6 +925,7 @@ function updateUi() {
   $("#progress-bar").style.width = `${(completed / STEPS.length) * 100}%`;
   $("#progress-label").textContent = `${completed} of ${STEPS.length} steps`;
   $("#run-all").disabled = !state.runId || state.busy || completed === STEPS.length || !evaluationLocked();
+  updateExtraSteps();
   $("#connect").disabled = !canConnect();
   $("#disconnect").disabled = !state.runId || state.busy || !(state.run && (state.run.connection || state.run.contract));
   updateReadiness();
@@ -909,6 +1096,10 @@ function applyRun(body) {
   state.evaluations = body.evaluations || [];
   state.executions = body.executions || [];
   state.issues = body.issue_summary || null;
+  // Node-level evaluation + RCA (D266): separate artifacts, absent unless the run turned it on.
+  state.nodeReport = body.node_evaluation || null;
+  state.rca = body.rca || null;
+  if ("node_catalog_text" in body) state.nodeCatalogText = body.node_catalog_text || null;
   state.questions = body.questions || [];
   state.metricConfig = body.metric_config || null;
   state.metricIds = body.metric_ids || [];
@@ -916,6 +1107,7 @@ function applyRun(body) {
   // Only the run endpoint reports the product login (memory-only); other replies keep it.
   if ("product_login" in body) state.productLogin = body.product_login || null;
   fillGuidance();
+  fillNodeSettings();
   if (state.run && state.run.metric_selection) state.selectedMetrics = new Set(state.run.metric_selection.selected_metrics);
   renderConnection();
   renderReport(body);
@@ -944,6 +1136,8 @@ function renderReport(body) {
   renderMetrics();
   renderIssues();
   renderBugs();
+  renderNodes();
+  renderRca();
   renderBreakdown();
   renderTable();
   const rejected = $("#rejected");
@@ -1050,33 +1244,66 @@ function renderMetrics() {
   }));
 }
 
+// Bugs shown per category card; the rest are counted ("+N more") and reachable via the filter.
+const MAX_CATEGORY_BUGS = 5;
+
 function renderIssues() {
+  // Bugs grouped into PM categories at evaluation time (issue_summary.json, D265).
   const block = $("#issues-block");
   const summary = state.issues;
   block.classList.toggle("hidden", !state.kpis);
-  if (!summary || !summary.issues.length) {
+  const entries = new Map(bugEntries().map((entry) => [entry.bug.bug_id, entry]));
+  if (!entries.size) {
     $("#issues-sub").textContent = "";
     $("#issues").replaceChildren(el("div", { class: "empty-card", text: state.kpis ? "No issues were found in this run." : "" }));
     return;
   }
-  const known = summary.issues.filter((i) => i.known_gap).length;
-  $("#issues-sub").replaceChildren(...[el("b", { text: plural(summary.issues.length, "consolidated issue") }),
-    el("span", { text: `${plural(summary.total_findings, "finding")} across ${plural(summary.affected_questions, "answer")}` }),
-    known ? el("span", { text: plural(known, "known limitation") }) : null].filter(Boolean));
-  $("#issues").replaceChildren(...summary.issues.map((issue) => {
-    const view = el("button", { class: "link-btn", type: "button", text: `View ${plural(issue.affected_question_ids.length, "failing question")}` });
-    view.addEventListener("click", () => filterToQuestions(issue.affected_question_ids, `${issue.issue_id} · ${issue.title}`));
-    return el("div", { class: `issue sev-${issue.severity}` },
-      el("div", { class: "issue-head" },
-        el("span", { class: "issue-id", text: `${issue.issue_id} · ${human(issue.theme)}` }),
-        el("span", { class: "issue-pills" }, ...issue.categories.map((cat) => pill(metricLabel(cat).toLowerCase(), "blue")),
-          issue.known_gap ? pill("known limitation", "neutral") : null, pill(issue.severity, issue.severity))),
-      el("div", { class: "issue-title", text: issue.title }),
-      el("div", { class: "issue-action" }, el("b", { text: "Recommended action: " }), issue.recommended_action),
-      issue.examples.length ? el("ul", { class: "issue-examples" }, issue.examples.map((x) => el("li", { text: x }))) : null,
-      el("div", { class: "issue-foot" }, el("span", { text: `${plural(issue.occurrences, "finding")} · ${plural(issue.affected_question_ids.length, "affected answer")}` })),
-      view);
-  }));
+  if (!summary) {
+    $("#issues-sub").textContent = "";
+    $("#issues").replaceChildren(el("div", { class: "empty-card", text: "Bugs are not categorised for this run (evaluated before categories existed, or categorisation is turned off). Run Evaluate again to categorise them; the bug list is below." }));
+    return;
+  }
+  const questions = new Set(summary.categories.flatMap((c) => c.question_ids));
+  const left = summary.uncategorised_bug_ids.length;
+  $("#issues-sub").replaceChildren(...[el("b", { text: `${summary.categories.length} ${summary.categories.length === 1 ? "category" : "categories"}` }),
+    el("span", { text: `${plural(summary.bugs, "bug")}${questions.size ? ` across ${plural(questions.size, "question")}` : ""}` }),
+    left ? el("span", { class: "issues-warn", title: summary.notes.join("\n"), text: `${plural(left, "bug")} not categorised (categorisation ${summary.status === "unavailable" ? "failed" : "incomplete"})` }) : null].filter(Boolean));
+  const cards = summary.categories.map((category) => issueCard({
+    id: category.category_id, name: category.name, description: category.description,
+    severity: category.severity, bugIds: category.bug_ids, questionIds: category.question_ids,
+  }, entries));
+  if (left) {
+    const ids = summary.uncategorised_bug_ids;
+    const qs = [...new Set(ids.flatMap((id) => (entries.get(id) ? entries.get(id).questions : [])))];
+    const worst = ids.reduce((best, id) => {
+      const sev = entries.get(id) ? entries.get(id).severity : "low";
+      return SEVERITY_RANK[sev] > SEVERITY_RANK[best] ? sev : best;
+    }, "low");
+    cards.push(issueCard({ id: "Uncategorised", name: "Not categorised", description: "The categorisation call failed for these bugs; see each bug below.", severity: worst, bugIds: ids, questionIds: qs }, entries));
+  }
+  $("#issues").replaceChildren(...cards);
+}
+
+function issueCard(category, entries) {
+  const view = el("button", { class: "link-btn", type: "button", text: `View ${plural(category.questionIds.length, "failing question")}` });
+  view.addEventListener("click", () => filterToQuestions(category.questionIds, `${category.id} · ${category.name}`));
+  const bugs = category.bugIds.map((id) => entries.get(id)).filter(Boolean);
+  const shown = bugs.slice(0, MAX_CATEGORY_BUGS).map(({ bug, questions, known }) => {
+    const row = state.rows.find((r) => r.question_id === bug.question_id);
+    const link = el("button", { class: "issue-bug", type: "button", title: bug.description, text: `${bug.bug_id} · ${bug.title}` });
+    if (row) link.addEventListener("click", () => openDrawer(row));
+    return el("li", {}, link, el("span", { class: "issue-bug-meta", text: ` ${plural(questions.length, "question")}` }), known ? pill("known gap", "neutral") : null);
+  });
+  const more = bugs.length - shown.length;
+  return el("div", { class: `issue sev-${category.severity}` },
+    el("div", { class: "issue-head" },
+      el("span", { class: "issue-id", text: category.id }),
+      el("span", { class: "issue-pills" }, pill(category.severity, category.severity))),
+    el("div", { class: "issue-title", text: category.name }),
+    el("div", { class: "issue-action", text: category.description }),
+    el("ul", { class: "issue-examples" }, ...shown, more > 0 ? el("li", { text: `+${more} more` }) : null),
+    el("div", { class: "issue-foot" }, el("span", { text: `${plural(bugs.length, "bug")} · ${plural(category.questionIds.length, "affected question")}` })),
+    view);
 }
 
 function filterToQuestions(ids, label) {
@@ -1306,6 +1533,7 @@ function openDrawer(row) {
     parts.push(section("Product response", ...content));
   }
   if (evaluation) parts.push(...evaluationSections(evaluation), ...detailSections(evaluation));
+  parts.push(...nodeSections(row.question_id));
   parts.push(section(["Scenario", pill(row.mode, row.mode === "grounded" ? "blue" : "neutral")], kvList([
     ["Title", row.scenario_title], ["Business goal", row.business_goal],
     ["Persona task", scenario ? scenario.typical_task || "" : ""],
@@ -1539,6 +1767,16 @@ async function boot() {
   $("#save-guidance").addEventListener("click", () => saveGuidance(false));
   $("#remove-guidance").addEventListener("click", () => saveGuidance(true));
   $("#reevaluate").addEventListener("click", reevaluate);
+  $("#node-enabled").addEventListener("change", toggleNodes);
+  $("#save-nodes").addEventListener("click", () => saveNodes(true));
+  $("#run-nodes").addEventListener("click", runNodeEvaluation);
+  $("#node-text").addEventListener("input", renderNodeSettings);
+  $("#node-file").addEventListener("change", renderNodeSettings);
+  $("#node-example").addEventListener("click", async (e) => {
+    e.preventDefault();
+    try { $("#node-text").value = await (await fetch("/api/node-template")).text(); renderNodeSettings(); }
+    catch (err) { toast(`Could not load the example: ${err.message}`, "error"); }
+  });
   for (const b of $$("#context-source button")) b.addEventListener("click", () => setContextSource(b.dataset.source));
   setContextSource("response_field");
   $("#question-complexity").addEventListener("change", (e) => { state.questionComplexity = e.target.value; });
@@ -1549,7 +1787,9 @@ async function boot() {
   $("#connect").addEventListener("click", connect);
   $("#disconnect").addEventListener("click", disconnect);
   $("#run-all").addEventListener("click", runAll);
-  for (const node of $$(".step")) $(".step-btn", node).addEventListener("click", () => withBusy(`Running ${node.dataset.step}`, () => runStep(node.dataset.step)));
+  for (const node of $$(".step[data-step]")) $(".step-btn", node).addEventListener("click", () => withBusy(`Running ${node.dataset.step}`, () => runStep(node.dataset.step)));
+  $("#step-nodes").addEventListener("click", () => runNodeEvaluation({ stay: true }));
+  $("#step-rca").addEventListener("click", runRca);
   for (const b of $$("#filter button")) b.addEventListener("click", () => {
     state.filter = b.dataset.filter;
     for (const x of $$("#filter button")) x.classList.toggle("on", x === b);

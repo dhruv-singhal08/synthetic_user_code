@@ -281,6 +281,10 @@ def test_evaluate_run_mode_updates_manifest(
     assert (run_dir / "evaluations.json").is_file()
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert {"scenarios", "evaluations", "bug_candidates"} <= set(manifest["artifacts"])
+    # the run's bugs grouped into PM categories after evaluation (D265)
+    summary = json.loads((run_dir / "issue_summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "complete" and manifest["artifacts"]["issue_summary"]
+    assert [c["bug_ids"] for c in summary["categories"]] == [["BUG_001"]]
 
 
 def test_evaluate_legacy_run_without_metric_config_explains_migration(

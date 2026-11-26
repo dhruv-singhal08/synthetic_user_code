@@ -439,7 +439,12 @@ async function reevaluate() {
 // --- node-level evaluation + RCA (D266) -------------------------------------------------------
 function nodeOn() { return Boolean(state.run && state.run.node_evaluation); }
 
+// Refill the toggle / text only when the SAVED node settings changed (or another run opened):
+// any other save on the page (guidance, lock, ...) must not undo an unsaved toggle or wipe text.
 function fillNodeSettings() {
+  const saved = `${state.runId}|${nodeOn()}|${state.nodeCatalogText || ""}`;
+  if (state.nodeSaved === saved) return;
+  state.nodeSaved = saved;
   $("#node-enabled").checked = nodeOn();
   $("#node-text").value = state.nodeCatalogText || "";
   $("#node-file").value = "";
@@ -456,6 +461,7 @@ function renderNodeSettings() {
   $("#run-nodes").disabled = state.busy;
   const r = state.nodeReport;
   $("#node-status").textContent = !state.runId ? "Start the run first; node information is saved per run."
+    : on && !nodeOn() ? "Not saved yet: upload or paste the node information, then press Save to turn it on."
     : !nodeOn() ? (state.nodeCatalogText ? "Off · node information saved (kept for later)." : "Off.")
       : r ? `On · last node evaluation ${new Date(r.created_at).toLocaleString()} · ${r.questions.length} question(s)`
         : done().has("evaluate") ? "On · press Run node evaluation (the next Evaluate step also runs it)." : "On · runs automatically after the Evaluate step.";

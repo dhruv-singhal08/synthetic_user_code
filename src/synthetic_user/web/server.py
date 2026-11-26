@@ -155,6 +155,15 @@ def create_app(
     app = FastAPI(title="Synthetic User", docs_url="/api/docs")
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+    @app.middleware("http")
+    async def revalidate_ui(request: Request, call_next: Any) -> Any:
+        """The page and its script / styles are revalidated on every load (ETag: cheap), so a
+        browser never mixes a cached old app.js with a newer index.html after an update."""
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.exception_handler(SyntheticUserError)
     async def _user_error(request: Request, exc: SyntheticUserError) -> JSONResponse:
         status = 404 if isinstance(exc, ArtifactNotFoundError) else 400

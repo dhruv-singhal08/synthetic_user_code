@@ -841,4 +841,10 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   and 6 Root-cause analysis (frozen with the reason until on + evaluated); Evaluation-page help
   on what to upload. Browser: toggle > upload file > Save > Run page cards Pending; no console
   errors. Gate: pytest 900 passed.
+- Fix (user report: node toggle / upload area appeared inconsistently): every save on the page
+  (lock evaluation, guidance, ...) refilled the node toggle from the saved state, turning an
+  unsaved "On" back off and clearing typed node information. Now refilled only when the saved
+  node settings change or another run opens; status says "Not saved yet" until Save. The page,
+  app.js and app.css are served with Cache-Control: no-cache (no stale script after an update).
+  Browser: toggle then lock / guidance / save / reload / off all consistent. Gate: 900 passed.
 

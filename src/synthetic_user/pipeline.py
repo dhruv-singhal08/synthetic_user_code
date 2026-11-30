@@ -49,7 +49,14 @@ from synthetic_user.models.evaluation import BugCandidate, EvaluationResult
 from synthetic_user.models.execution import ExecutionRecord, ProductOutcome
 from synthetic_user.models.kpi import RunKpis
 from synthetic_user.models.metrics import MetricSelection, ResolvedMetricConfig
-from synthetic_user.models.node_eval import NodeCatalog, NodeEvaluationReport, RcaReport
+from synthetic_user.models.node_eval import (
+    NodeCatalog,
+    NodeEvaluationProgress,
+    NodeEvaluationReport,
+    QuestionNodeEvaluation,
+    RcaReport,
+    TraceStatus,
+)
 from synthetic_user.models.persona import Persona
 from synthetic_user.models.product import ProductDescription
 from synthetic_user.models.question import QuestionCase, RejectedQuestion
@@ -61,7 +68,11 @@ from synthetic_user.nodes.evaluator.bugs import consolidate_bugs
 from synthetic_user.nodes.evaluator.issue_summary import IssueCategoriser
 from synthetic_user.nodes.evaluator.kpis import compute_kpis, kpis_csv
 from synthetic_user.nodes.executor.executor import ProductExecutor
-from synthetic_user.nodes.node_eval.evaluator import NodeCase, NodeEvaluator
+from synthetic_user.nodes.node_eval.evaluator import (
+    NodeCase,
+    NodeEvaluator,
+    node_information_hash,
+)
 from synthetic_user.nodes.question.generator import QuestionGenerator
 from synthetic_user.nodes.rca.analyst import RcaCase, RootCauseAnalyst
 from synthetic_user.nodes.scenario.generator import ScenarioGenerator
@@ -107,6 +118,7 @@ STEP_ARTIFACTS: dict[Step, dict[str, str]] = {
         "issue_summary": "issue_summary.json",
         # Node-level evaluation and RCA (D266): written later, on request; never required.
         "node_evaluation": "node_evaluation.json",
+        "node_evaluation_progress": "node_evaluation.progress.json",
         "rca": "rca.json",
     },
 }
@@ -116,9 +128,11 @@ RAW_DIR = "raw"
 MAX_PROBLEMS_SHOWN = 10
 # reference_packs: written only for grounded scenarios. issue_summary: only when enabled (and
 # absent in runs evaluated before D265).
-OPTIONAL_ARTIFACTS = frozenset({"reference_packs", "issue_summary", "node_evaluation", "rca"})
+OPTIONAL_ARTIFACTS = frozenset(
+    {"reference_packs", "issue_summary", "node_evaluation", "node_evaluation_progress", "rca"}
+)
 # Written after the evaluate step (D266): a new evaluation deletes them (their results are stale).
-LATER_EVALUATE_ARTIFACTS = frozenset({"node_evaluation", "rca"})
+LATER_EVALUATE_ARTIFACTS = frozenset({"node_evaluation", "node_evaluation_progress", "rca"})
 
 
 @dataclass(frozen=True)
@@ -686,9 +700,29 @@ class SyntheticUserPipeline:
             client=client,
         )
         cases = [NodeCase(*case) for case in self._node_cases(run_id)]
+        # Progress (D274): saved after every judged question; an interrupted evaluation with the
+        # same node information resumes (questions without a trace are tried again).
+        progress_file = self._file(run_id, "node_evaluation_progress")
+        digest = node_information_hash(catalog)
+        done: dict[str, QuestionNodeEvaluation] = {}
+        if self._store.exists(progress_file):
+            saved = self._store.read_model(progress_file, NodeEvaluationProgress)
+            if saved.node_information_hash == digest:
+                done = {
+                    q.question_id: q for q in saved.questions if q.trace_status is TraceStatus.OK
+                }
+        progress = NodeEvaluationProgress(
+            node_information_hash=digest, questions=list(done.values())
+        )
+
+        def save(result: QuestionNodeEvaluation) -> None:
+            progress.questions.append(result)
+            self._store.write_model(progress_file, progress)
+
         with self._named_trace(run_id, "node_evaluation"):
-            report = await evaluator.evaluate(cases)
+            report = await evaluator.evaluate(cases, done=done, on_result=save)
         self._store.write_model(self._file(run_id, "node_evaluation"), report)
+        self._store.delete(progress_file)
         self._log.info(
             "Node evaluation: %d question(s), %d with a trace",
             len(report.questions),

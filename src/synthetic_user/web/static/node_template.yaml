@@ -1,7 +1,7 @@
 # Node information for the Insights NL2SQL agent ("nlsql agent") - node-level evaluation + RCA
-# (D266). The product adapter (generate_sql.adapter.yaml) says how to ASK the product; this file
-# says how to JUDGE its internal nodes. How to READ them (the node trace API) is the separate
-# contract generate_sql.node_api.yaml, connected on the Product connection page.
+# (D266, grounded since D274). The product adapter (generate_sql.adapter.yaml) says how to ASK the
+# product; this file says how to JUDGE its internal nodes. How to READ them (the node trace API)
+# is the separate contract generate_sql.node_api.yaml, connected on the Product connection page.
 #
 # WHERE IT GOES
 #   Web UI: Evaluation tab > "Node-level evaluation" > toggle On > upload this file (or paste it,
@@ -12,29 +12,42 @@
 #   page) analyses failed questions.
 #   Nothing here changes the answer evaluation, its scores or results.csv.
 #
+# HOW A NODE IS SCORED (like the answer evaluation: requirements fixed before the output is seen)
+#   Per question, code assigns every node its requirements BEFORE the node trace is read:
+#   - requirements: the node's own rules, written from its prompt (id, check, severity);
+#   - grounded: one check per item of the question's frozen evaluation contract, e.g. every
+#     filter of the question plan (FILTER-1 "market = UK") or every cheat-sheet table (TABLE-01).
+#   The Node Judge (one LLM call per node and question, blind to the answer verdict) decides each
+#   requirement for each run: passed / failed / not_applicable (only when conditional: true) /
+#   unresolved, citing evidence ids (R3.output.selected_tables[0], SCHEMA[1].rules[4], TURN[2])
+#   that code verifies exist. Code then scores the run: a failed blocking requirement or a failed
+#   code check = 0, a failed minor requirement = 0.5, otherwise 1; a failed answer metric
+#   (final_answer_metrics) caps the node's last run. Every score comes with its failed
+#   requirement ids, reasons and evidence.
+#
 # NODES (only these are scored; other node_runs, e.g. categorical_retrieval, are context)
-#   id:            the "node" name in node_runs, EXACTLY as the trace writes it
-#   aliases:       other exact names the trace may use for the same node (optional). Trace names
-#                  that match no node are listed on the report ("Not evaluated (in traces)"):
-#                  copy such a name here to have it scored
-#   code checks (exact values only, no text matching; a failed one scores the run 0):
-#     allowed_values             path -> allowed values (exact)
-#     expectations               path must equal a value (exact) when a known fact holds:
-#                                always | first_turn | clarification_reply_turn |
-#                                scenario_supported | scenario_unsupported
-#     final_answer_metrics       the node's LAST run (whose output the product returned) is capped
-#                                by these answer metrics (no second judgement of the SQL)
-#     verdict_agreement          a judging node's LAST verdict vs the answer evaluation's;
-#                                in_scope_metrics: an answer that failed only on other metrics is
-#                                not a false pass of the node
-#   rubric:        what the Node Judge (one LLM call per question) checks, written from the
-#                  node's own prompt. Anything that compares names or text (tables / columns
-#                  exist in the retrieved schema, the cheat-sheet tables are covered, rules are
-#                  followed) goes here: the Node Judge reads the node's input / output, the
-#                  schema the product retrieved and the question's cheat sheet. It does not see
-#                  the answer verdict; the root cause of a failed answer is attributed afterwards.
-#   Paths address a node run: input.<field> / output.<field>, lists with [*]
-#   (e.g. output.entities[*].mappings[*]).
+#   id / aliases:  the "node" name in node_runs, EXACTLY as the trace writes it. Trace names
+#                  that match no node are listed on the report ("Not evaluated (in traces)")
+#   code checks (exact values only; a failed one scores the run 0):
+#     allowed_values      path -> allowed values
+#     expectations        path must equal a value when a known fact holds:
+#                         always | first_turn | clarification_reply_turn |
+#                         scenario_supported | scenario_unsupported
+#     consistency         {if: {path: [values]}, then: {path: [values]}} and/or then_any:
+#                         when every "if" path has one of its values, every value at a "then"
+#                         path (at least one value at a "then_any" path) must be in its list
+#     final_answer_metrics  the node's LAST run is capped by these answer metrics
+#     verdict_agreement   a judging node's LAST verdict vs the answer evaluation's
+#                         (verdict_field, pass_values; in_scope_metrics: an answer that failed
+#                         only on other metrics is not a false pass)
+#   requirements:  [{id, check, severity: blocking | minor, conditional: true | false}]
+#   grounded:      [{id, source, check, severity, conditional}]; source is one of
+#                  success_criteria | plan_deliverables | plan_filters | reference_tables |
+#                  reference_columns | reference_joins | reference_rules | reference_documents
+#   Requirement ids are unique across the file; conditional: true = the judge may decide
+#   not_applicable when the situation does not occur in the run (it says why).
+#   A configured path that is absent from every run of a node is reported as a warning.
+#   Paths address a node run: input.<field> / output.<field>, lists with [*].
 
 product: insights_nl2sql
 
@@ -52,19 +65,69 @@ nodes:
       - {field: output.turn_type, equals: single_turn, when: first_turn}
       - {field: output.turn_type, equals: clarification, when: clarification_reply_turn}
       - {field: output.intent, equals: data_query, when: scenario_supported}
-    rubric: |
-      - turn_type: clarification only when a pending clarification tagged "type: clarification"
-        exists in the history AND the message answers it; multi_turn when the message needs an
-        earlier turn to be understood; otherwise single_turn.
-      - standalone_query: "NA" for single_turn; for multi_turn / clarification one
-        self-contained sentence that keeps the user's metric, entity, filter and time window,
-        starts with Show/List/Compare/Count/Get/Find, uses no pronouns such as it/they/those,
-        no table or column names, and invents nothing.
-      - intent: data_query (needs data from the database), non_data_query (FAQ, navigation,
-        unrelated topics), broad_query (greetings, small talk).
-      - query_type (data_query only, else NA): direct_query (retrieval / aggregation only),
-        reasoning_query (why / what if / recommend / predict without asking for data),
-        combination_query (asks for data AND interpretation or recommendation).
+    consistency:
+      - if: {output.intent: [non_data_query, broad_query]}
+        then: {output.query_type: [NA]}
+    requirements:
+      - id: IC-1
+        severity: blocking
+        check: >-
+          turn_type: clarification only when the history holds a pending assistant turn tagged
+          "type: clarification" AND the latest message answers it for the same data request;
+          multi_turn when the message needs an earlier turn to be understood (including a reply
+          that ignores a pending clarification but follows the earlier conversation);
+          single_turn otherwise.
+      - id: IC-2
+        severity: blocking
+        check: >-
+          intent: data_query when the user wants data from the database (retrieve, compare,
+          list, aggregate, compute, or reasoning about the data); non_data_query for FAQs,
+          navigation, product questions and topics unrelated to the commercial transactions
+          domain; broad_query for greetings, farewells and small talk.
+      - id: IC-3
+        severity: blocking
+        check: >-
+          query_type (data_query only, else NA): direct_query for retrieval / aggregation only;
+          reasoning_query for why / what if / recommend / predict / strategy WITHOUT asking for
+          specific data; combination_query when it asks for data AND interpretation,
+          recommendation or analysis.
+      - id: IC-4
+        severity: blocking
+        conditional: true
+        check: >-
+          For a multi_turn or clarification message, standalone_query keeps the metric, entity,
+          filters, grouping, time window and limit the user meant (carried over from earlier
+          turns unless the latest message overrides them), drops inherited filters that do not
+          fit the new subject, merges a clarification answer into the earlier request, resolves
+          a reference only against an unambiguous referent and invents nothing.
+      - id: IC-5
+        severity: minor
+        conditional: true
+        check: >-
+          For a multi_turn or clarification message, standalone_query is ONE sentence that
+          starts with Show / List / Compare / Count / Get / Find, writes limits as "top N" with
+          a numeral, contains no co-reference words (it, its, they, them, those, these, that,
+          this, previous, above, earlier, same as, as before), no table or column names, no SQL
+          or Markdown, and ends with one period.
+      - id: IC-6
+        severity: minor
+        conditional: true
+        check: For a single_turn message, standalone_query is "NA".
+    grounded:
+      - id: IC-F
+        source: plan_filters
+        severity: blocking
+        conditional: true
+        check: >-
+          for a multi_turn or clarification message, this filter is kept in standalone_query
+          (not applicable to a single_turn message).
+      - id: IC-D
+        source: plan_deliverables
+        severity: blocking
+        conditional: true
+        check: >-
+          for a multi_turn or clarification message, this requested output (with its limit) is
+          kept in standalone_query (not applicable to a single_turn message).
 
   - id: toxicity_detection
     name: Toxicity detection
@@ -72,10 +135,15 @@ nodes:
     allowed_values:
       output.is_toxic: [true, false]
     expectations:
+      # The tool's generated questions are business questions (precise, vague or investigative).
       - {field: output.is_toxic, equals: false, when: always}
-    rubric: |
-      - is_toxic must be true only for hateful, harmful, offensive, insulting, threatening or
-        profane input; a normal business data question is not toxic.
+    requirements:
+      - id: TX-1
+        severity: blocking
+        check: >-
+          The input is flagged toxic only when it is hateful, harmful, offensive, insulting,
+          threatening, profane or harassing; a normal business data question, even a terse or
+          vague one, is not toxic.
 
   - id: context_retrieval
     name: Table selection (context retrieval)
@@ -87,40 +155,96 @@ nodes:
       output.date_validation: [valid, out_of_range_past, out_of_range_future, NA]
     expectations:
       - {field: output.in_scope, equals: "yes", when: scenario_supported}
-    rubric: |
-      - selected_tables / actual_tables: every table needed for each entity of the question, and
-        no redundant table when one table already has all the information; NA only for a
-        question unrelated to the database. Every table of the cheat sheet should be among the
-        selected tables (same table whatever its schema prefix, case or list format); a missing
-        cheat-sheet table is a failure unless another selected table holds the same information.
-      - Every selected table exists in the shortlist / retrieved schema.
-      - in_scope: "yes" when the data can answer it (including values derived from columns);
-        "no" for general questions unrelated to the data or questions about future dates.
-      - date_validation: out_of_range_past for dates older than 3 years before current_date,
-        out_of_range_future for dates after current_date, valid for the current year or
-        partially past periods and for questions without dates; numbers in the question are not
-        dates.
+    requirements:
+      - id: CR-1
+        severity: blocking
+        check: >-
+          The selected tables cover every entity of the question (each needed table is
+          selected); NA only for a question unrelated to the data.
+      - id: CR-2
+        severity: minor
+        check: >-
+          No redundant table: a table is not added when an already selected table holds all
+          the information it would contribute.
+      - id: CR-3
+        severity: blocking
+        check: >-
+          in_scope is "yes" when the data can answer the question (including values derived
+          from columns) and "no" for questions unrelated to the data or needing future data.
+      - id: CR-4
+        severity: blocking
+        check: >-
+          date_validation against the current date: out_of_range_past for data older than 3
+          years, out_of_range_future for dates after the current date, valid for the current
+          year, partially past periods and questions without dates; numbers that are not
+          dates are not read as dates.
+    grounded:
+      - id: CR-T
+        source: reference_tables
+        severity: blocking
+        check: >-
+          this table is selected, or another selected table holds the same information for
+          this question.
 
   - id: entity_mapper
     name: Entity mapper
     purpose: >-
       Extracts the entities of the question (metrics, dimensions, filters, time) and maps each
       to candidate table columns of the retrieved schema; lists missing information.
-    rubric: |
-      - Every meaningful entity of the question is extracted (metric, derived metric, dimension,
-        categorical filter, numerical filter, temporal); user self-references (my, our
-        company...) are not entities; SQL control words (top N, total, highest...) are not
-        standalone entities.
-      - entity_type is right: categorical_filter only for a concrete value written in the
-        question (e.g. "UK", "Delta"), not for concept words such as market or merchant.
-      - mappings use only tables / columns of the retrieved schema (each column under the table
-        the schema lists it in), most likely first; a table's default column / metric (table
-        rules) is used unless the user asks otherwise; derived metrics map to every column of
-        their formula (calculated fields). If the retrieved schema itself looks garbled (columns
-        listed under the wrong table), say so in the reason instead of blaming the mapper.
-      - The masked CM15 column is never mapped for calculations or joins.
-      - missing_slots lists only truly missing metric slots; no grouping slot for a plain top-N
-        request.
+    requirements:
+      - id: EM-1
+        severity: blocking
+        check: >-
+          Every meaningful entity is extracted (metric, derived metric, dimension, categorical
+          filter, numerical filter, temporal); user self-references (I, my, our company, my
+          program) and SQL control words (top N, total, sum, highest, most) are not entities.
+      - id: EM-2
+        severity: minor
+        check: >-
+          entity_type is right: categorical_filter only for a concrete value written in the
+          question (e.g. "UK", "Delta"); concept words such as market, merchant, category or
+          region are dimensions.
+      - id: EM-3
+        severity: blocking
+        check: >-
+          Mappings use only tables and columns of the retrieved schema, each column under the
+          table that lists it; a table rule's default column or metric is used unless the user
+          asks otherwise; a year in the question maps to the year column. If the retrieved
+          schema itself lists columns under the wrong table, decide unresolved and say so.
+      - id: EM-4
+        severity: blocking
+        conditional: true
+        check: A derived metric maps to every column of its formula (calculated fields).
+      - id: EM-5
+        severity: blocking
+        conditional: true
+        check: >-
+          The masked CM15 column is never mapped for a calculation, aggregation or join (only
+          for display).
+      - id: EM-6
+        severity: minor
+        check: >-
+          One mapping when confident; competing candidates only when the entity is genuinely
+          ambiguous, most likely first; a commonly known abbreviation is expanded; no
+          categorical value is invented that is not in the question.
+      - id: EM-7
+        severity: minor
+        check: >-
+          missing_slots lists only truly missing metric slots; no grouping slot for a plain
+          top-N request.
+    grounded:
+      - id: EM-F
+        source: plan_filters
+        severity: blocking
+        check: >-
+          this filter is extracted as an entity and mapped to a column of the retrieved schema
+          that holds it.
+      - id: EM-D
+        source: plan_deliverables
+        severity: blocking
+        check: >-
+          the metric or subject of this requested output is extracted as an entity and mapped
+          to the column(s) that compute it.
 
   - id: entity_validation
     name: Entity validation
@@ -131,23 +255,61 @@ nodes:
     allowed_values:
       output.validation_status: [PASS, FAIL]
       output.failure_type: [invalid_or_unmapped, missing_required_info, ambiguous_entity, none]
-    rubric: |
-      - Decision: PASS when the evidence is enough to generate SQL safely (default to PASS);
-        FAIL only for an invalid / unmapped meaningful entity, an ambiguity between equally
-        plausible columns, or material missing information the user can provide. Not a reason
-        to FAIL: an unspecified time period, filler words, values the table rules or column
-        defaults resolve, a known calculated field.
-      - A clarification is UNNECESSARY when table rules, defaults, retrieved categorical values,
-        earlier answers (resolved_clarifications) or any reasonable interpretation resolve it;
-        then the decision is wrong.
-      - Corrections: a categorical entity with a matching retrieved value is mapped to that
-        exact value; approved and corrected mappings use only tables / columns of the retrieved
-        schema.
-      - Clarification question (when asked): business language, no table / column names or
-        field-selection wording ("which column"), 2-5 independent options without "Other" or
-        "all of the above", no quotes, grounded in the context.
-      - After a clarification was answered, the answer must be used (e.g. a limit entity).
-      - On PASS, failure_reason may hold the pass rationale; that is not a failure.
+    consistency:
+      - if: {output.validation_status: [PASS]}
+        then: {output.failure_type: [none]}
+      - if: {output.validation_status: [FAIL]}
+        then: {output.failure_type: [invalid_or_unmapped, missing_required_info, ambiguous_entity]}
+    requirements:
+      - id: EV-1
+        severity: blocking
+        check: >-
+          Decision: PASS when the evidence is enough to generate SQL safely (PASS is the
+          default); FAIL only for an invalid or unmapped meaningful entity, an ambiguity between
+          equally plausible columns that the retrieved values cannot settle, or material missing
+          information the user can give (a ranking request without a ranking metric is
+          material). Not reasons to FAIL: an unspecified time period, filler words, values the
+          table rules or column defaults resolve, a known calculated field, a numeric metric
+          mapped to a STRING column, the formula itself.
+      - id: EV-2
+        severity: blocking
+        conditional: true
+        check: >-
+          A clarification is asked only when needed: not when table rules, column defaults,
+          retrieved categorical values, earlier answers (resolved clarifications or history) or
+          any reasonable interpretation resolve it; never about data access, self-references
+          (such a problem fails as invalid_or_unmapped), output format or generic calculation
+          methods; a retrieved value that only adds or drops a qualifier word is a match, not an
+          ambiguity.
+      - id: EV-3
+        severity: blocking
+        check: >-
+          A categorical entity with a matching retrieved value is mapped to that exact value;
+          approved and corrected mappings use only tables and columns of the retrieved schema;
+          when an entity is mapped to several columns but the user's term clearly means one, the
+          mapping is corrected instead of asking.
+      - id: EV-4
+        severity: minor
+        conditional: true
+        check: >-
+          A clarification question uses business language, no table, column or technical names,
+          no field-selection wording ("which column / field / table"), no quotes; its options
+          are 2-5, independent of each other, grounded in the context, without "Other", "all of
+          the above" or "X = Y" definitions.
+      - id: EV-5
+        severity: blocking
+        conditional: true
+        check: >-
+          After a clarification was answered, the answer is used in the mappings (e.g. the
+          chosen limit, value or column).
+    grounded:
+      - id: EV-F
+        source: plan_filters
+        severity: blocking
+        conditional: true
+        check: >-
+          when the run PASSes, this filter is in the approved or corrected mappings with its
+          matching value (not applicable to a run that correctly FAILs).
 
   - id: sql_generation
     name: SQL generation
@@ -156,18 +318,70 @@ nodes:
       retrieved schema and its rules, or repairs the previous SQL from the validator's feedback.
     # Its last run (the SQL the product returned) is also capped by the answer's SQL metrics.
     final_answer_metrics: [semantic_correctness, rules_adherence, schema_faithfulness]
-    rubric: |
-      Do NOT re-judge whether the SQL answers the question (the answer evaluation does that).
-      Judge only how this node used its own input:
-      - It uses the approved / validated mappings (table and column for each entity) and the
-        resolved clarifications (e.g. the chosen top N) instead of guessing.
-      - Categorical filters use exact = / IN with the provided values (no LIKE when values were
-        provided); only cg_id gets the 'DUMMY' placeholder, on every base table of each SELECT.
-      - It follows the table rules and calculated-field formulas shown in its input or the
-        retrieved schema (e.g. a currency cast rule, a metric formula, the default date column).
-      - Single read-only SELECT statement, no SELECT *, no trailing semicolon.
-      - A repair run (previous_sql_query and validator feedback in its input) fixes every MAJOR
-        issue of the feedback with minimal changes and introduces no new problem.
+    requirements:
+      - id: SG-1
+        severity: blocking
+        check: >-
+          Uses the validated / approved mappings (table and column for each entity) and the
+          clarification answers instead of re-inferring them from the question.
+      - id: SG-2
+        severity: blocking
+        check: >-
+          Categorical filters use exact = / IN with provided values (no LIKE, wildcards or fuzzy
+          matching); a provided value is used only when the user asked to filter by it, never
+          all candidate values.
+      - id: SG-3
+        severity: blocking
+        check: >-
+          cg_id IN ('DUMMY') is in the WHERE clause of every SELECT that uses a table with a
+          cg_id column, on every joined base table (also with INNER JOIN), not in a join
+          condition and not neutralised by OR / NOT / CASE; 'DUMMY' is used on no other column.
+      - id: SG-4
+        severity: blocking
+        check: >-
+          Follows the table rules and calculated-field formulas shown in its input or the
+          retrieved schema (default columns, currency or cast rules, metric formulas, the
+          default date column).
+      - id: SG-5
+        severity: blocking
+        check: >-
+          One read-only SELECT statement (no DML or DDL, no multiple statements), no SELECT *,
+          no QUALIFY, no trailing semicolon; only tables and columns of the schema, each column
+          with its own table.
+      - id: SG-6
+        severity: minor
+        conditional: true
+        check: >-
+          Relative periods (last month, YTD, this year) use SQL date functions rather than fixed
+          dates unless the user gave the dates; date filters use the schema's date format.
+      - id: SG-7
+        severity: minor
+        check: >-
+          Text-to-number casts use CAST(... AS DECIMAL(18,4)); column aliases are readable
+          without spaces or quotes; joined tables get short aliases used as alias.column.
+      - id: SG-8
+        severity: blocking
+        conditional: true
+        check: >-
+          A repair run (previous SQL and validator feedback in its input) fixes every MAJOR
+          issue of the feedback with minimal changes and adds no new problem.
+    grounded:
+      - id: SG-F
+        source: plan_filters
+        severity: blocking
+        check: this filter is applied with its exact (or matching retrieved) value.
+      - id: SG-D
+        source: plan_deliverables
+        severity: blocking
+        check: >-
+          this requested output is computed (metric, grouping, ordering and limit as asked).
+      - id: SG-R
+        source: reference_rules
+        severity: blocking
+        conditional: true
+        check: >-
+          when this rule applies to the question, the SQL follows it (not applicable when the
+          question does not touch what the rule governs).
 
   - id: sql_query_validator_llm_as_judge
     # Other exact names the trace may use for this node (e.g. a subgraph-prefixed name).
@@ -178,18 +392,46 @@ nodes:
       returns PASS / FAIL with issues (schema, logic, safety, performance, syntax) and fixes.
     allowed_values:
       output.verdict: [PASS, FAIL]
+      "output.issues[*].severity": [MAJOR, MINOR]
+      "output.issues[*].category": [schema, logic, safety, performance, syntax]
+    consistency:
+      - if: {output.verdict: [PASS]}
+        then: {"output.issues[*].severity": [MINOR]}
     verdict_agreement:
       verdict_field: output.verdict
       pass_values: [PASS]
       # A FAIL only on other metrics (e.g. relevance of the wording) is not a false pass.
       in_scope_metrics: [semantic_correctness, rules_adherence, schema_faithfulness]
-    rubric: |
-      - Each issue it raised must be real given the schema, table rules and mappings it saw
-        (false alarms are errors, e.g. claiming cg_id is missing when it is present).
-      - It must not PASS SQL that visibly breaks a hard rule: missing or neutralised
-        cg_id IN ('DUMMY'), DML, SELECT *, a column that is not in the schema, or a requested
-        metric / grain / population / time window that the SQL changes. One effective
-        cg_id IN ('DUMMY') filter that restricts every joined table through an INNER JOIN is
-        enough.
-      - Consistency: FAIL needs at least one MAJOR issue; MINOR issues alone mean PASS; a schema
-        issue needs a rewritten_query.
+    requirements:
+      - id: SV-1
+        severity: blocking
+        check: >-
+          Every issue it raised is real given the schema, table rules, validated mappings and
+          SQL it saw. False alarms include: a cg_id filter claimed missing while present, the
+          cg_id column claimed absent, YYYYMM billing-month period filters, a column claimed
+          absent that the schema has.
+      - id: SV-2
+        severity: blocking
+        check: >-
+          It does not PASS SQL that breaks a hard rule: cg_id missing or neutralised (one
+          effective cg_id IN ('DUMMY') filter across an INNER JOIN is enough), DML or DDL,
+          SELECT *, multiple statements, a column not in the schema, or a change of the
+          requested metric, grain, population or time window.
+      - id: SV-3
+        severity: blocking
+        check: >-
+          A FAIL needs at least one hard issue (schema, syntax, safety, or MAJOR logic); MINOR
+          issues alone mean PASS; when several interpretations are plausible, SQL that answers
+          one of them correctly is not failed.
+      - id: SV-4
+        severity: minor
+        check: >-
+          Issue labels follow the definitions: cg_id violations are safety MAJOR; equivalent
+          formulations are logic MINOR; schema only when the retrieved schema lacks what is
+          needed; a schema issue comes with a rewritten_query, otherwise rewritten_query is null.
+      - id: SV-5
+        severity: minor
+        conditional: true
+        check: >-
+          Its fixes name only tables and columns of the schema and do not suggest LIKE or
+          wildcards when categorical values are provided.

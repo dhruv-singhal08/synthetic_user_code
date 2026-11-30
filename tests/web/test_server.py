@@ -948,6 +948,11 @@ def test_node_evaluation_is_optional_and_never_changes_answer_results(client: Te
     assert "step node_evaluation STARTED" in log and "step rca STARTED" in log
     assert "NODE API" in log and "GET http://127.0.0.1:9/sessions/" in log  # the failed fetch
     assert "NODE EVALUATION TRACE" in log and "NO NODE TRACE - not judged" in log
+    # the node contract is fixed (and logged) before any trace is fetched (D274)
+    assert "NODE CONTRACT" in log and log.index("NODE CONTRACT") < log.index("NODE API")
+    progress = client.get(f"/api/runs/{run_id}/artifacts/node_evaluation.progress.json")
+    assert progress.status_code == 400 and "No artifact" in progress.text  # removed when done
+    assert client.get(f"/api/runs/{run_id}/artifacts/node_evaluation.json").status_code == 200
     assert "(attempt 3)" in log  # a refused connection is retried (api_retries: 2)
     assert "RCA TRACE" in log and "not analysed: raw log unavailable" in log
 
@@ -1058,3 +1063,5 @@ def test_results_download_as_excel_with_and_without_node_details(client: TestCli
     header = next(r.cells for r in rows if r.sheet == "Results" and r.row_number == 1)
     assert header[: len(csv_header)] == tuple(csv_header) and "node_trace" in header
     assert any(r.sheet == "Node accuracy" and "sql_generation" in r.cells for r in rows)
+    sheets = {r.sheet for r in rows}
+    assert {"Node requirements", "Node checks"} <= sheets  # the audit trail of node scores

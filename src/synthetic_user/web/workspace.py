@@ -24,6 +24,7 @@ from synthetic_user.adapters.contract import ProductContract
 from synthetic_user.adapters.http_common import HttpOptionsBase
 from synthetic_user.adapters.http_json import HttpJsonOptions
 from synthetic_user.adapters.http_sse import HttpSseOptions
+from synthetic_user.adapters.node_trace import literal_credentials
 from synthetic_user.core.config import AppConfig, ProductAdapterType
 from synthetic_user.core.exceptions import (
     ArtifactNotFoundError,
@@ -970,7 +971,9 @@ class Workspace:
 
     def results_workbook(self, run_id: str, *, with_nodes: bool) -> bytes:
         """The results as an Excel workbook (D269): sheet "Results" (the results.csv columns, plus
-        the node columns when asked) and, with nodes, sheet "Node accuracy" (one row per node)."""
+        the node columns when asked) and, with nodes, sheets "Node accuracy" (one row per node),
+        "Node requirements" (per requirement counts) and "Node checks" (every decided check of
+        every node run with its evidence: the audit trail of each node score, D274)."""
         rows, columns = self._result_table(run_id, with_nodes)
         sheets = [Sheet("Results", columns, [[row.get(c, "") for c in columns] for row in rows])]
         report = self._read(run_id, NODE_EVALUATION, NodeEvaluationReport)
@@ -1008,6 +1011,8 @@ class Workspace:
                     ],
                 )
             )
+            sheets.append(_requirement_sheet(report))
+            sheets.append(_node_check_sheet(report))
         return write_xlsx(sheets)
 
     def node_catalog_text(self, run_id: str) -> str | None:
@@ -1040,6 +1045,12 @@ class Workspace:
             api = contract.resolve(base_url)
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
+        literal = literal_credentials(api.headers)
+        if literal:  # never store a secret with the run (D274)
+            raise ConfigError(
+                f"node API header(s) {', '.join(literal)} hold a literal value: write "
+                "${ENV_VAR} in the contract and set that environment variable"
+            )
         self._store.write_text(run_artifact(state.run_id, NODE_API_CONTRACT), text)
         connection = NodeConnection(
             base_url=base_url.strip() or None,
@@ -1096,4 +1107,56 @@ def _reference_of(upload: Upload, guide: Upload | None, max_chars: int) -> Refer
         max_chars=max_chars,
         guide=guide.content if guide else None,
         guide_name=guide.filename if guide else None,
+    )
+
+
+def _requirement_sheet(report: NodeEvaluationReport) -> Sheet:
+    header = ["node", "requirement", "severity", "passed", "failed", "unresolved"]
+    header += ["not_applicable", "check"]
+    return Sheet(
+        "Node requirements",
+        header,
+        [
+            [
+                n.node,
+                q.requirement,
+                q.severity.value,
+                str(q.passed),
+                str(q.failed),
+                str(q.unresolved),
+                str(q.not_applicable),
+                q.check,
+            ]
+            for n in report.nodes
+            for q in n.requirements
+        ],
+    )
+
+
+def _node_check_sheet(report: NodeEvaluationReport) -> Sheet:
+    header = ["question_id", "run_id", "node", "run", "run_score", "check", "source"]
+    header += ["outcome", "severity", "requirement", "why", "evidence", "inherited_from"]
+    return Sheet(
+        "Node checks",
+        header,
+        [
+            [
+                q.question_id,
+                r.run_id or "",
+                r.node,
+                str(r.run),
+                r.status.value if r.score is None else f"{r.score:g}",
+                c.check,
+                c.source.value,
+                c.outcome.value,
+                c.severity.value if c.severity else "",
+                c.requirement or "",
+                c.detail,
+                c.evidence or "",
+                c.inherited_from or "",
+            ]
+            for q in report.questions
+            for r in q.runs
+            for c in r.checks
+        ],
     )

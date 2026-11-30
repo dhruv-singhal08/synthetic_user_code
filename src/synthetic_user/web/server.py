@@ -434,6 +434,7 @@ def create_app(
             transport,
             retries=node_settings.api_retries,
             wait_seconds=node_settings.api_retry_wait_seconds,
+            env=environ,
         )
 
     def node_setup(run_id: str, state: Any) -> tuple[NodeCatalog, TraceApi]:

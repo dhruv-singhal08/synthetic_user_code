@@ -164,6 +164,13 @@ class IssueSummarySettings(_Section):
     max_categories: int = Field(default=8, ge=1, le=50)
 
 
+class JudgeScope(StrEnum):
+    """How many Node Judge calls a question takes (D275)."""
+
+    QUESTION = "question"  # ONE call for every evaluated node of the question (+ repairs)
+    NODE = "node"  # one call per evaluated node
+
+
 class NodeEvaluationSettings(_Section):
     """Node-level evaluation and root-cause analysis (D266), used only when a run turns node
     evaluation on and supplies its node information. Never changes the answer evaluation."""
@@ -172,6 +179,10 @@ class NodeEvaluationSettings(_Section):
     max_node_chars: int = Field(default=6_000, ge=500)
     # Characters of a session's raw log (after de-duplication) sent to one RCA call.
     max_raw_log_chars: int = Field(default=150_000, ge=5_000)
+    # question: one Node Judge call per question for all its nodes; a node whose decisions in
+    # that reply are invalid gets its own repair call (the others are kept). node: one call per
+    # node. Large-context reasoning models suit "question" (fewer calls, the whole session in view).
+    judge_scope: JudgeScope = JudgeScope.QUESTION
     # Node-trace / raw-log API calls at once.
     max_concurrency: int = Field(default=2, ge=1, le=32)
     # A trace API call that timed out, failed to connect or returned HTTP 429 / 5xx is retried

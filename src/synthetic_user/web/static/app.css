@@ -628,3 +628,17 @@ select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3p
 #nodes-table th { white-space: nowrap; }
 #nodes-table td:first-child { min-width: 220px; max-width: 420px; }
 .node-reason { margin-top: 4px; font-size: 12px; color: var(--fail); }
+/* Node evaluation (D274): requirement results and per-run check tables. */
+.node-reqs { margin-top: 12px; }
+.node-reqs summary, .node-run-reason { font-size: 13px; }
+pre.evidence { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; font-size: 12px; max-height: 160px; overflow: auto; max-width: 100%; }
+.node-checks { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.node-check { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.node-check.failed { border-left: 3px solid var(--fail); }
+.node-check.unresolved { border-left: 3px solid var(--warn); }
+.node-check-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.node-check-req { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.node-check-why { font-size: 13px; margin-top: 4px; }
+.node-reqs td.wide { min-width: 380px; }
+.node-reqs td.nowrap { white-space: nowrap; }
+.node-reqs tr.first-fail td:first-child, .dsec tr.first-fail td:first-child { box-shadow: inset 3px 0 0 var(--fail); }

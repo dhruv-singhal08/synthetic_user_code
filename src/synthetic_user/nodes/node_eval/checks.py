@@ -7,6 +7,7 @@ the Node Judge's job, with the node's data, the retrieved schema and the cheat s
 
 - node_error: the run reported an error;
 - allowed_values / expectations: a field's value equals one of the YAML's values exactly;
+- consistency: exact if / then rules over the node's own output (e.g. PASS => failure_type none);
 - final_answer_metrics: the node's LAST run (whose output the product returned) is capped by the
   answer evaluation's score of these metrics;
 - verdict_agreement: a judging node's LAST verdict vs this tool's verdict.
@@ -123,9 +124,56 @@ def code_checks(spec: NodeSpec, run: NodeRun, ctx: CheckContext, *, last: bool) 
                 str(value),
             )
         )
+    checks.extend(_consistency_checks(spec, doc))
     if last:
         checks.extend(_final_answer_checks(spec, doc, ctx))
     return checks
+
+
+def _consistency_checks(spec: NodeSpec, doc: dict[str, Any]) -> list[NodeCheck]:
+    checks: list[NodeCheck] = []
+    for index, rule in enumerate(spec.consistency, start=1):
+        if not all(
+            (values := values_at(doc, path)) and all(v in allowed for v in values)
+            for path, allowed in rule.if_.items()
+        ):
+            continue  # the rule does not apply to this run (or a path is absent)
+        condition = " and ".join(f"{path} in {allowed}" for path, allowed in rule.if_.items())
+        broken = [
+            f"{path} = {bad!r} (allowed {allowed})"
+            for path, allowed in rule.then.items()
+            for bad in values_at(doc, path)
+            if bad not in allowed
+        ]
+        broken += [
+            f"no value of {path} in {allowed} (found {values_at(doc, path)!r})"
+            for path, allowed in rule.then_any.items()
+            if not any(v in allowed for v in values_at(doc, path))
+        ]
+        checks.append(
+            _check(
+                f"consistency:{index}",
+                CheckOutcome.FAILED if broken else CheckOutcome.PASSED,
+                f"when {condition}: " + ("; ".join(broken) if broken else "consistent"),
+                "; ".join(broken) or None,
+            )
+        )
+    return checks
+
+
+def absent_paths(spec: NodeSpec, run: NodeRun) -> list[str]:
+    """Configured field paths absent from this run (a misnamed path never applies: the evaluator
+    warns when a path is absent from every run of the node). A ``[*]`` path over a list that is
+    present but empty (e.g. no issues) is not absent."""
+    doc = run_document(run)
+    return [path for path in spec.paths() if not _present(doc, path)]
+
+
+def _present(doc: dict[str, Any], path: str) -> bool:
+    if values_at(doc, path):
+        return True
+    head = path.split("[*]", 1)[0]
+    return head != path and any(isinstance(v, list) for v in values_at(doc, head))
 
 
 def _final_answer_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext) -> list[NodeCheck]:

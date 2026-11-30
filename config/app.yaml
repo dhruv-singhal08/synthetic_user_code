@@ -55,6 +55,7 @@ evaluation:
     batch_size: 25           # bugs per call; later batches reuse the categories so far
     max_categories: 8        # categories per run (the LLM names them from the bugs)
   node_evaluation:            # node accuracy + RCA (D266): only when a run turns it on
+    judge_scope: question    # question = ONE Node Judge call per question (+ repair calls); node = one per node
     max_node_chars: 6000     # per node run input / output sent to the Node Judge
     max_raw_log_chars: 150000  # per raw session log sent to one RCA call (after de-duplication)
     max_concurrency: 2       # node-trace / raw-log API calls at once

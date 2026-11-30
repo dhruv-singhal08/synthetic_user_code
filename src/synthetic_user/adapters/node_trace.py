@@ -3,7 +3,10 @@
 Node traces (evaluation contract v1.0) come in batches when the contract has ``batch``: ONE POST
 of ``{**body, session_ids_field: [ids]}`` returns ``{results_field: [trace, ...]}``, each trace
 found by its own ``session_id``; else one GET of ``eval_url`` per session. ``raw_url`` returns a
-session's full raw log (RCA). ``{session_id}`` is filled in; headers optional, no auth by default.
+session's full raw log (RCA). ``{session_id}`` is filled in; headers optional, no auth by default:
+a header value refers to the environment (``${VAR}``) and a credential header (Authorization,
+*token*, *key*, ...) must, so no secret is ever written in the contract stored with the run; the
+resolved values are scrubbed from every error and log line (D274).
 A timeout, connection error or HTTP 408 / 429 / 5xx is retried (``retries``, waiting
 ``wait_seconds`` x attempt; D271). A failure is a ``NodeTraceError`` (or, for one session of a
 batch, its reason); the caller records it per question (never as a judged question).
@@ -13,12 +16,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from urllib.parse import quote
 
-from synthetic_user.adapters.http_common import HttpRequest, HttpResult, host
+from synthetic_user.adapters.http_common import (
+    HttpRequest,
+    HttpResult,
+    host,
+    is_credential_header,
+    resolve_headers,
+    scrub_text,
+)
 from synthetic_user.adapters.http_json import urllib_transport
-from synthetic_user.core.exceptions import ProductAdapterError
+from synthetic_user.core.exceptions import ConfigError, ProductAdapterError
 from synthetic_user.core.trace import record_node_api
 from synthetic_user.models.node_eval import NodeTrace, TraceApi
 
@@ -34,6 +44,13 @@ class NodeTraceError(ProductAdapterError):
     """A node trace / raw log could not be fetched or read."""
 
 
+def literal_credentials(headers: Mapping[str, str]) -> list[str]:
+    """Credential headers whose value is written in the contract instead of ``${VAR}``."""
+    return [
+        name for name, value in headers.items() if is_credential_header(name) and "${" not in value
+    ]
+
+
 class NodeTraceClient:
     def __init__(
         self,
@@ -42,8 +59,18 @@ class NodeTraceClient:
         *,
         retries: int = 0,
         wait_seconds: float = 0,
+        env: Mapping[str, str] | None = None,
     ) -> None:
+        literal = literal_credentials(api.headers)
+        if literal:
+            raise ConfigError(
+                f"node API header(s) {', '.join(literal)} hold a literal value: write "
+                "${ENV_VAR} and set that environment variable (no secret in the contract)"
+            )
+        resolved = resolve_headers(api.headers, env or {})
         self._api = api
+        self._headers = resolved.values
+        self._secrets = resolved.secrets
         self._transport = transport or urllib_transport
         self._retries = retries
         self._wait_seconds = wait_seconds
@@ -120,7 +147,7 @@ class NodeTraceClient:
         """One call, retried when transient; every attempt is a NODE API block in run.log (header
         names only; a long response is shown as its size and first characters: the traces each
         question was judged on are in its NODE EVALUATION TRACE / LLM CALL blocks)."""
-        headers = {"accept": "application/json", **self._api.headers}
+        headers = {"accept": "application/json", **self._headers}
         if body is not None:
             headers["content-type"] = "application/json"
         request = HttpRequest(
@@ -147,11 +174,13 @@ class NodeTraceClient:
                     request=sent,
                     status=None,
                     body=None,
-                    error=f"{exc} (attempt {attempt})",
+                    error=self._scrub(f"{exc} (attempt {attempt})"),
                 )
                 if last:
                     raise NodeTraceError(
-                        f"{method} {host(url)} failed after {attempt} attempt(s): {exc}"
+                        self._scrub(
+                            f"{method} {host(url)} failed after {attempt} attempt(s): {exc}"
+                        )
                     ) from exc
                 await asyncio.sleep(self._wait_seconds * attempt)
                 continue
@@ -180,14 +209,20 @@ class NodeTraceClient:
             header_names=names,
             request=sent,
             status=result.status,
-            body=shown,
+            body=self._scrub(shown),
             error=None,
         )
         if result.status != 200:
             raise NodeTraceError(
-                f"{method} {host(url)} returned HTTP {result.status}: {text[:MAX_ERROR_BODY_CHARS]}"
+                self._scrub(
+                    f"{method} {host(url)} returned HTTP {result.status}: "
+                    f"{text[:MAX_ERROR_BODY_CHARS]}"
+                )
             )
         return text
+
+    def _scrub(self, text: str) -> str:
+        return scrub_text(text, self._secrets)
 
 
 def _parse(document: object, session_id: str) -> NodeTrace:

@@ -41,7 +41,7 @@ from synthetic_user.models.node_eval import (
 from synthetic_user.models.question import QuestionCase
 from synthetic_user.models.scenario import Scenario
 from synthetic_user.nodes.node_eval.attribution import answer_failed
-from synthetic_user.nodes.node_eval.judge_prompt import bounded_json
+from synthetic_user.nodes.node_eval.evidence import shrink_json
 from synthetic_user.nodes.rca.condense import CondensedLog, condense
 from synthetic_user.nodes.rca.prompt import PROMPTS, RcaContext, build_rca_prompt
 
@@ -251,7 +251,7 @@ class RootCauseAnalyst:
             ambiguity=case.question.question_characteristics.ambiguity_level.value,
             criteria="; ".join(case.scenario.success_criteria),
             outcome=execution.outcome.value,
-            response=bounded_json(execution.response.model_dump(mode="json"), MAX_CONTEXT_CHARS),
+            response=shrink_json(execution.response.model_dump(mode="json"), MAX_CONTEXT_CHARS),
             evaluation=evaluation_text,
             node_results=node_text,
         )

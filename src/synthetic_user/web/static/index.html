@@ -283,12 +283,12 @@
         <div class="card-body custom-grid hidden" id="node-body">
           <div>
             <label class="label" for="node-text">Node information (YAML)</label>
-            <textarea id="node-text" rows="12" spellcheck="false" placeholder="product, trace_api (eval_url, raw_url) and the nodes to evaluate, each with its checks and rubric"></textarea>
+            <textarea id="node-text" rows="12" spellcheck="false" placeholder="product and the nodes to evaluate, each with its code checks, requirements and grounded requirements"></textarea>
           </div>
           <div>
             <label class="label" for="node-file">Or upload a file</label>
             <input id="node-file" type="file" accept=".yaml,.yml,.json">
-            <p class="help">What to give here: the <b>instructions for judging each node</b>, one YAML file with <b>product</b> and <b>nodes</b> (per node: id exactly as in the trace, purpose, code checks, rubric written from the node's prompt). For the Insights NL2SQL agent upload <code>config/products/generate_sql.nodes.yaml</code>. The node API itself is connected on the <b>Product connection</b> page (URL + <code>generate_sql.node_api.yaml</code>).</p>
+            <p class="help">What to give here: the <b>instructions for judging each node</b>, one YAML file with <b>product</b> and <b>nodes</b> (per node: id exactly as in the trace, purpose, code checks, and requirements with ids and severities written from the node's prompt; grounded requirements are repeated for every item of each question's evaluation contract). For the Insights NL2SQL agent upload <code>config/products/generate_sql.nodes.yaml</code>. The node API itself is connected on the <b>Product connection</b> page (URL + <code>generate_sql.node_api.yaml</code>).</p>
             <p class="help"><a href="#" id="node-example">Insert the example</a> (that same file, 7 nodes) · <a href="/api/node-template">download it</a></p>
             <p class="help" id="node-status">Node-level evaluation is off.</p>
             <button type="button" class="btn btn-sm" id="save-nodes">Save</button>
@@ -530,6 +530,7 @@
         <p class="issues-sub" id="nodes-sub"></p>
         <div class="node-starts" id="node-starts"></div>
         <div class="card"><div class="table-wrap flat"><table class="table" id="nodes-table"><thead></thead><tbody></tbody></table></div></div>
+        <div class="node-reqs" id="node-reqs"></div>
       </div>
 
       <div id="rca-block" class="report-block hidden">

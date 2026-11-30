@@ -924,3 +924,30 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   tests.
 - Gate: ruff / format / mypy pass; pytest 911 passed.
 - NOT verified: the real batch API on the laptop (shape taken from the user's screenshot).
+
+## Grounded node evaluation (2026-12-01) - user request (D274)
+
+- Files: models/node_eval.py (requirements, grounded, consistency, Severity, NodeCoverage,
+  RequirementStat, NodeEvaluationProgress, report warnings / judge info), nodes/node_eval/
+  contract.py + evidence.py (new), evaluator.py (rewritten), judge_prompt.py/.yaml (rewritten),
+  checks.py (consistency, absent paths), adapters/node_trace.py (env headers, scrubbing),
+  rca/analyst.py, pipeline.py (progress / resume), web/server.py, workspace.py (literal
+  credentials refused, Excel sheets), app.js / app.css / index.html (requirement results,
+  drawer check cards, warnings), generate_sql.nodes.yaml = node_template.yaml, tests, README.
+- Gate: ruff / format / mypy pass; pytest 918 passed.
+- Verified offline: end-to-end through the web API with the shipped node files, a stub batch
+  API serving realistic 7-node traces and a scripted judge (contract logged before the first
+  trace call, 1 batch call, 7 judge calls per question of ~10k chars, scores / root cause /
+  KPIs / Excel, no progress file left); browser (Brave): report, requirement table, drawer,
+  no console errors.
+- NOT verified: the real /eval field names (the report now warns about any configured field
+  never present) and Node Judge accuracy with SafeChain on real traces.
+
+## One Node Judge call per question (2026-12-01) - user request (D275)
+
+- Files: core/config.py (JudgeScope, judge_scope), config/app.yaml + app.safechain.yaml (judge_scope,
+  SafeChain timeout 300 s), models/node_eval.py (report judge_scope), nodes/node_eval/
+  judge_prompt.py/.yaml (multi-node template), evaluator.py (question call + per-node repair,
+  later-run evidence refused), tests, README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 920 passed. E2E: 3 calls for 3 questions (was 21).
+- NOT verified: reply quality and latency of one whole-question call on GPT-5.5 via SafeChain.

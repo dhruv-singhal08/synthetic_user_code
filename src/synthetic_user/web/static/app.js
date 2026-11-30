@@ -600,6 +600,7 @@ function renderNodes() {
     $("#nodes-sub").replaceChildren(el("span", { text: !nodeOn() ? "" : !nodeConnection() ? "Connect the node trace API on the Product connection page, then run node evaluation." : "Not run yet." }));
     $("#node-starts").replaceChildren();
     $("#nodes-table thead").replaceChildren(); $("#nodes-table tbody").replaceChildren();
+    $("#node-reqs").replaceChildren();
     return;
   }
   const traced = r.questions.filter((q) => q.trace_status === "ok");
@@ -614,6 +615,8 @@ function renderNodes() {
     r.node_information_hash ? el("span", { class: "muted", title: "Fingerprint of the node instructions this evaluation used (also in run.log). If it changes after you edit the file, the new version was used.", text: `node instructions ${r.node_information_hash}` }) : null,
     missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace: not judged, left out of every figure (hover for why)` }) : null,
     ...agreement.map((t) => el("span", { text: t })),
+    r.judge_model ? el("span", { class: "muted", title: "The model that judged the nodes and the version of the Node Judge prompt (also in run.log)", text: `judge ${r.judge_model} · prompt ${r.judge_prompt_hash || "-"}` }) : null,
+    ...(r.config_warnings || []).map((w) => el("span", { class: "issues-warn", text: `Warning: ${w}` })),
     Object.keys(r.unmatched_nodes || {}).length ? el("span", {
       class: "muted",
       title: "Node names found in the traces that match no node id or alias in the node instructions (shown as context to the Node Judge, not scored). If a node you expect to be scored is listed here, add this exact name to its aliases.",
@@ -641,11 +644,20 @@ function renderNodes() {
     chips.push(chip);
   }
   $("#node-starts").replaceChildren(...(chips.length ? [el("span", { text: "Root cause of failed answers:" }), ...chips] : []));
+  // Most failed requirement of a node (own failures): its id, count and text (D274).
   const topReason = (node) => {
-    const counts = {};
-    for (const q of traced) for (const x of q.runs) if (x.node === node && x.score != null && x.score < 1 && !x.inherited) counts[x.reason] = (counts[x.reason] || 0) + 1;
+    const counts = {}; const texts = {};
+    for (const q of traced) for (const x of q.runs) {
+      if (x.node !== node) continue;
+      for (const c of x.checks) {
+        if (c.outcome !== "failed" || c.inherited_from) continue;
+        const key = c.source === "llm" ? c.check.split(":")[0] : c.check;
+        counts[key] = (counts[key] || 0) + 1;
+        texts[key] = texts[key] || c.requirement || c.detail;
+      }
+    }
     const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
-    return best ? `${best[0]}${best[1] > 1 ? ` (×${best[1]})` : ""}` : "";
+    return best ? { text: `${best[0]} failed ×${best[1]}`, title: texts[best[0]] } : null;
   };
   const head = [["Node", "", ""], ["Pass rate", "", "Runs scoring 1 / runs scored"], ["Scored", "num", "Node runs scored"], ["Failed", "num", "Runs below 1 that failed on their own"],
     ["Inherited", "num", "Runs below 1 only because their input was already wrong"], ["Undecided", "num", "Runs the Node Judge could not decide"],
@@ -661,12 +673,32 @@ function renderNodes() {
     const reason = topReason(n.node);
     return el("tr", { class: n.root_causes && n.root_causes === maxRoot ? "first-fail" : null },
       el("td", {}, name, el("div", { class: "issue-bug-meta", text: n.node }),
-        reason ? el("div", { class: "node-reason clamp", title: reason, text: `Most common failure: ${reason}` }) : null),
+        reason ? el("div", { class: "node-reason clamp", title: reason.title, text: `Most failed: ${reason.text}` }) : null),
       el("td", {}, rate),
       el("td", { class: "num", text: String(n.runs_scored) }), el("td", { class: "num", text: String(n.failed_own) }),
       el("td", { class: "num", text: String(n.inherited) }), el("td", { class: "num", text: String(n.inconclusive) }),
       el("td", { class: "num", text: String(n.questions_not_run) }), el("td", { class: "num", text: String(n.root_causes || 0) }));
   }));
+  renderRequirementStats(r);
+}
+
+// Per requirement of every node (D274): how often it passed, failed, was unresolved or did not
+// apply, over all runs (a grounded requirement over all its question items).
+function renderRequirementStats(r) {
+  const rows = r.nodes.flatMap((n) => (n.requirements || []).map((q) => ({ node: n.name, ...q })));
+  if (!rows.length) { $("#node-reqs").replaceChildren(); return; }
+  const head = ["Node", "Requirement", "Severity", "Passed", "Failed", "Unresolved", "Not applicable", "Check"];
+  const table = el("table", { class: "table" },
+    el("thead", {}, el("tr", {}, head.map((h, i) => el("th", { class: i >= 3 && i <= 6 ? "num" : null, text: h })))),
+    el("tbody", {}, rows.map((q) => el("tr", { class: q.failed ? "first-fail" : null },
+      el("td", { class: "nowrap", text: q.node }), el("td", { class: "nowrap", text: q.requirement }),
+      el("td", { text: q.severity }), el("td", { class: "num", text: String(q.passed) }),
+      el("td", { class: "num", text: String(q.failed) }), el("td", { class: "num", text: String(q.unresolved) }),
+      el("td", { class: "num", text: String(q.not_applicable) }),
+      el("td", { class: "wide" }, el("div", { class: "clamp", title: q.check, text: q.check }))))));
+  $("#node-reqs").replaceChildren(el("details", { class: "raw" },
+    el("summary", { text: `Requirement results (${rows.length} requirements, decided per run)` }),
+    el("div", { class: "table-wrap flat" }, table)));
 }
 
 function renderRca() {
@@ -724,14 +756,35 @@ function nodeSections(questionId) {
         ["Minor node defects", (q.minor_defects || []).join(", ") || "—"],
         ...((q.review_flags || []).length ? [["Needs review", q.review_flags.join("; ")]] : []),
         ["Did not run", q.not_run.join(", ") || "—"], ...(q.judge_note ? [["Node Judge", q.judge_note]] : [])]),
-        ...q.runs.map((r) => el("details", { class: "raw" },
-          el("summary", { text: `${r.node}#${r.run} · ${r.score == null ? human(r.status) : `score ${r.score}`}${r.inherited ? " (inherited)" : ""} · ${r.reason}` }),
-          el("ul", {}, r.checks.map((c) => el("li", { text: `[${c.source}] ${c.check}: ${c.outcome} - ${c.detail}${c.evidence ? ` (“${c.evidence}”)` : ""}` })))))];
+        ...q.runs.map(nodeRunDetails)];
     out.push(section("Node evaluation", ...body));
   }
   const rca = state.rca && state.rca.results.find((x) => x.question_id === questionId);
   if (rca) out.push(section("Root-cause analysis", rcaCard(rca)));
   return out;
+}
+
+// One node run in the question drawer: code's score explanation, coverage, then every check
+// (code checks and the requirement decisions) with its evidence (D274).
+function nodeRunDetails(r) {
+  const cov = r.coverage;
+  const coverage = cov ? `${cov.passed} passed · ${cov.failed} failed · ${cov.unresolved} unresolved · ${cov.not_applicable} not applicable of ${cov.assigned} requirements` : "";
+  const tone = { passed: "pass", failed: "fail", unresolved: "warn", not_applicable: "neutral" };
+  const checks = r.checks.map((c) => el("div", { class: `node-check ${c.outcome}` },
+    el("div", { class: "node-check-head" },
+      el("b", { text: c.check }),
+      pill(c.outcome + (c.severity ? ` · ${c.severity}` : ""), tone[c.outcome] || "neutral"),
+      c.source === "code" ? el("small", { class: "muted", text: "code check" }) : null),
+    c.requirement ? el("div", { class: "node-check-req", text: c.requirement }) : null,
+    el("div", { class: "node-check-why", text: c.detail }),
+    c.inherited_from ? el("small", { class: "muted", text: `Inherited from ${c.inherited_from}` }) : null,
+    c.evidence ? el("pre", { class: "evidence", text: c.evidence }) : null));
+  return el("details", { class: "raw" },
+    el("summary", { text: `${r.run_id ? `${r.run_id} · ` : ""}${r.node}#${r.run} · ${r.score == null ? human(r.status) : `score ${r.score}`}${r.inherited ? " (inherited)" : ""}` }),
+    el("p", { class: "node-run-reason", text: r.reason }),
+    coverage ? el("p", { class: "muted", text: coverage }) : null,
+    (r.observations || []).length ? el("p", { class: "muted", text: `Observations (not scored): ${r.observations.join("; ")}` }) : null,
+    el("div", { class: "node-checks" }, checks));
 }
 
 // Metrics whose evidence is retrieved context: the connection page then asks for its source.

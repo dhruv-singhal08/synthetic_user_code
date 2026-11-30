@@ -66,6 +66,10 @@ def config_path(tmp_path: Path) -> Path:
         if v is not None
     }
     data["paths"]["artifacts_dir"] = str(tmp_path / "artifacts")
+    # trace API retries are kept (exercised) but do not wait
+    data.setdefault("evaluation", {}).setdefault("node_evaluation", {})[
+        "api_retry_wait_seconds"
+    ] = 0
     path = tmp_path / "app.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return path
@@ -943,13 +947,15 @@ def test_node_evaluation_is_optional_and_never_changes_answer_results(client: Te
     log = client.get(f"/api/runs/{run_id}/artifacts/run.log").text
     assert "step node_evaluation STARTED" in log and "step rca STARTED" in log
     assert "NODE API" in log and "GET http://127.0.0.1:9/sessions/" in log  # the failed fetch
-    assert "NODE EVALUATION TRACE" in log and "no node trace:" in log
+    assert "NODE EVALUATION TRACE" in log and "NO NODE TRACE - not judged" in log
+    assert "(attempt 3)" in log  # a refused connection is retried (api_retries: 2)
     assert "RCA TRACE" in log and "not analysed: raw log unavailable" in log
 
-    # with the toggle on, the Evaluate step runs node evaluation too; a new evaluation drops RCA
+    # the Evaluate step (and so Run all) never runs node evaluation, even with the toggle on;
+    # a new evaluation drops the node results and RCA of the previous one
     again = _steps(client, run_id, "evaluate")
-    assert again["detail"]["node_evaluation_questions"] == len(report["questions"])
-    assert again["rca"] is None and again["node_evaluation"] is not None
+    assert "node_evaluation_questions" not in again["detail"]
+    assert again["rca"] is None and again["node_evaluation"] is None
     # off again: the information is kept, results stay as they are
     off = client.post(f"/api/runs/{run_id}/nodes", data={"enabled": "false"}).json()
     assert off["state"]["node_evaluation"] is False and off["node_catalog_text"]
@@ -997,6 +1003,12 @@ def test_node_api_is_connected_like_the_product_and_node_columns_are_opt_in(
         f"/api/runs/{run_id}/node-connection", data={"url": "http://127.0.0.1:9"}
     ).json()["state"]["node_connection"]
     assert connected["eval_url"].startswith("http://127.0.0.1:9/sessions/{session_id}/eval")
+    # the example contract fetches traces in batches (POST, several session ids per call)
+    assert connected["batch_url"] == "http://127.0.0.1:9/sessions/eval/batch"
+    assert connected["batch_size"] == 5
+    client.post(f"/api/runs/{run_id}/node-evaluation")
+    log = client.get(f"/api/runs/{run_id}/artifacts/run.log").text
+    assert "POST http://127.0.0.1:9/sessions/eval/batch" in log and '"session_ids"' in log
     custom = b'eval_url: "http://x:1/t/{session_id}"\n'
     state = client.post(
         f"/api/runs/{run_id}/node-connection",
@@ -1007,7 +1019,7 @@ def test_node_api_is_connected_like_the_product_and_node_columns_are_opt_in(
     assert state["node_connection"]["raw_url"] is None
 
     body = client.post(f"/api/runs/{run_id}/node-evaluation").json()
-    assert [k for k, _ in body["node_columns"]][:2] == ["node_trace", "first_failing_node"]
+    assert [k for k, _ in body["node_columns"]][:2] == ["node_trace", "root_cause_node"]
     assert all(r["node_trace"].startswith("unavailable") for r in body["node_rows"].values())
     # no raw_url in this contract: RCA explains itself
     assert "raw_url" in client.post(f"/api/runs/{run_id}/rca").text

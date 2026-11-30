@@ -18,6 +18,7 @@ CUT_MARK = " …[cut]"
 
 @dataclass(frozen=True)
 class JudgedRun:
+    run_id: str  # R1, R2, ... in execution order: the judge answers with it (no name parsing)
     spec: NodeSpec
     run: NodeRun
     code_checks: Sequence[NodeCheck]
@@ -35,13 +36,55 @@ class JudgeContext:
     schema: str
     response_type: str
     final: str
-    verdict: str
-    findings: str = "none"
 
 
 def bounded_json(value: Any, max_chars: int) -> str:
     text = json.dumps(value, ensure_ascii=False, default=str)
     return text if len(text) <= max_chars else text[: max_chars - len(CUT_MARK)] + CUT_MARK
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def fit_tables(tables: Sequence[dict[str, Any]], max_chars: int) -> str:
+    """Tables (cheat sheet / retrieved schema) as JSON within ``max_chars`` WITHOUT cutting any
+    rule (D271: a cut used to land exactly in the rules). Each level starts from the full tables:
+    1. long calculated fields shortened and "why" dropped; 2. also at most COLUMNS_KEPT column
+    names per table; 3. column names dropped (their number kept). Rules are always whole, even
+    when that leaves the text over the budget."""
+    text = _dump(list(tables))
+    if len(text) <= max_chars:
+        return text
+    for keep in (None, COLUMNS_KEPT, 0):
+        text = _dump([_shrunk(t, keep) for t in tables])
+        if len(text) <= max_chars:
+            break
+    return text
+
+
+# Characters kept per calculated field, and column names kept per table, when tables must shrink.
+CALC_CHARS = 300
+COLUMNS_KEPT = 25
+
+
+def _shrunk(table: dict[str, Any], keep: int | None) -> dict[str, Any]:
+    out = {k: v for k, v in table.items() if k != "why"}
+    fields = table.get("calculated_fields")
+    if isinstance(fields, list):
+        out["calculated_fields"] = [_short(f, CALC_CHARS) for f in fields]
+    columns = table.get("columns")
+    if keep is not None and isinstance(columns, list) and len(columns) > keep:
+        if keep:
+            out["columns"] = [*columns[:keep], f"... {len(columns) - keep} more column(s)"]
+        else:
+            out["columns"] = f"{len(columns)} column(s), names left out to fit"
+    return out
+
+
+def _short(value: Any, limit: int) -> Any:
+    text = value if isinstance(value, str) else _dump(value)
+    return text if len(text) <= limit else text[:limit] + CUT_MARK
 
 
 def _code_checks(checks: Sequence[NodeCheck]) -> str:
@@ -60,6 +103,7 @@ def build_node_judge_prompt(
     blocks = [
         PROMPTS.text(
             "run_header",
+            run_id=item.run_id,
             run_key=item.run.key,
             seq=item.run.seq,
             turn=item.run.turn,
@@ -77,7 +121,7 @@ def build_node_judge_prompt(
         for item in runs
     ]
     other_lines = [
-        f"- {run.key} (step {run.seq}, turn {run.turn}): {bounded_json(run.output, max_chars // 2)}"
+        f"- {run.key} (step {run.seq}, turn {run.turn}): {bounded_json(run.output, max_chars // 4)}"
         for run in others
     ]
     user = PROMPTS.text(
@@ -94,8 +138,6 @@ def build_node_judge_prompt(
             schema=context.schema,
             response_type=context.response_type,
             final=context.final,
-            verdict=context.verdict,
-            findings=context.findings,
         ),
         runs="\n\n".join(blocks),
         others="\n".join(other_lines) or PROMPTS.text("no_others"),

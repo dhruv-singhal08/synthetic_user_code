@@ -890,3 +890,37 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   blocks), nodes/node_eval/evaluator.py (NODE EVALUATION TRACE), nodes/rca/analyst.py (RCA
   TRACE), tests/web/test_server.py (run.log assertions). Gate: pytest 904 passed.
 
+## Node evaluator review fixes (2026-11-30) - user-shared review (D271)
+
+- Files: models/node_eval.py (schema_columns, in_scope_metrics, attribution fields, root_causes,
+  node_information_hash, traces_unavailable), core/config.py + app.yaml / app.safechain.yaml
+  (api_retries, api_retry_wait_seconds, max_concurrency 2), adapters/node_trace.py (retry),
+  nodes/node_eval/attribution.py (new), checks.py (names_at, cheat-sheet guard, schema check,
+  scope-aware agreement), evaluator.py (blind judge, run-key normalising, per-run evidence,
+  attribution, logging), judge_prompt.py/.yaml (fit_tables, evidence_sources, rules), columns.py,
+  rca/analyst.py (shared answer_failed), web/server.py (node_client), workspace.py (Excel),
+  app.js (root-cause chips, drawer, hash), generate_sql.nodes.yaml = node_template.yaml, tests.
+- Gate: ruff / format / mypy pass; pytest 911 passed.
+- NOT verified: a real run against the /eval API with SafeChain (the review's run).
+
+## No text matching in node evaluation (2026-11-30) - user request (D272)
+
+- Files: models/node_eval.py (exact node lookup, removed keys refused, VerdictAgreement),
+  nodes/node_eval/checks.py (exact checks only, last-run metrics / agreement), evaluator.py
+  (run ids R1.., shape-only reply validation, no catalog index), judge_prompt.py/.yaml (run ids,
+  names compared by the judge), rca/analyst.py + prompt.yaml (no quote matching), pipeline.py,
+  core/trace.py (LLM call count), generate_sql.nodes.yaml = node_template.yaml (rubrics carry the
+  former checks), tests, README.
+- Gate: ruff / format / mypy pass; pytest 909 passed.
+- NOT verified: a real run on the laptop (the second review was made on the pre-D271 code).
+
+## Node traces in batches, not in Run all (2026-11-30) - user request (D273)
+
+- Files: models/node_eval.py (BatchTraceApi, optional eval_url, 180 s), adapters/node_trace.py
+  (node_traces POST batch, _call for GET/POST), core/trace.py (method + request body), evaluator.py
+  (_traces / _fetch in chunks), checks.py (exact clarification_reply), web/server.py (Evaluate
+  step no longer runs node evaluation), workspace.py (batch_url / batch_size), app.js (texts),
+  generate_sql.node_api.yaml = node_api_template.yaml, generate_sql.nodes.yaml = node_template.yaml,
+  tests.
+- Gate: ruff / format / mypy pass; pytest 911 passed.
+- NOT verified: the real batch API on the laptop (shape taken from the user's screenshot).

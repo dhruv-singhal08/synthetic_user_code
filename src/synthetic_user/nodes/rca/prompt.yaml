@@ -74,6 +74,5 @@ no_node_results: "not available (node-level evaluation was not run for this ques
 
 # Retry feedback (analyst.py).
 empty_chain: "causal_chain must contain at least one step"
-unknown_node: "step ${index}: ${node} is not a node of this product (use a listed name)"
+unknown_node: "step ${index}: ${node} is not a node of this product (use a listed name exactly)"
 root_not_first: "root_cause_node must be the node of the first causal_chain step"
-evidence_not_found: "step ${index}: the evidence is not an exact quote from the session log"

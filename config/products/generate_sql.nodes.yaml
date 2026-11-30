@@ -7,27 +7,32 @@
 #   Web UI: Evaluation tab > "Node-level evaluation" > toggle On > upload this file (or paste it,
 #   or "Insert the example", which is this same content) > Save. Then Product connection page >
 #   "Node trace API" card: URL + generate_sql.node_api.yaml > Connect. Per run; turning the
-#   toggle off keeps both. Evaluate runs node evaluation right after it (Run page card 5 /
-#   "Run node evaluation" re-run it); "Run RCA" (Run page card 6 / Report page) analyses failed
-#   questions.
+#   toggle off keeps both. After the Evaluate step, "Run node evaluation" (Run page card 5 /
+#   Report page) runs it; it is not part of "Run all". "Run RCA" (Run page card 6 / Report
+#   page) analyses failed questions.
 #   Nothing here changes the answer evaluation, its scores or results.csv.
 #
 # NODES (only these are scored; other node_runs, e.g. categorical_retrieval, are context)
-#   id:            the "node" name in node_runs (case-insensitive; "subgraph:" prefixes ignored)
-#   aliases:       other names the trace may use for the same node (optional). Trace names that
-#                  match no node are listed on the report ("Not evaluated (in traces)")
-#   code checks (no LLM; a failed one scores the run 0):
-#     allowed_values             path -> allowed values
-#     expectations               path must equal a value when a known fact holds:
+#   id:            the "node" name in node_runs, EXACTLY as the trace writes it
+#   aliases:       other exact names the trace may use for the same node (optional). Trace names
+#                  that match no node are listed on the report ("Not evaluated (in traces)"):
+#                  copy such a name here to have it scored
+#   code checks (exact values only, no text matching; a failed one scores the run 0):
+#     allowed_values             path -> allowed values (exact)
+#     expectations               path must equal a value (exact) when a known fact holds:
 #                                always | first_turn | clarification_reply_turn |
 #                                scenario_supported | scenario_unsupported
-#     catalog_tables / catalog_columns   names must exist in the run's reference catalog
-#     covers_cheat_sheet_tables  every table of the question's cheat sheet must be selected
-#     final_answer_metrics       the run that produced the final SQL is scored by these answer
-#                                metrics (no second judgement of the SQL)
-#     verdict_agreement          an LLM-as-judge node's verdict vs the answer evaluation's
+#     final_answer_metrics       the node's LAST run (whose output the product returned) is capped
+#                                by these answer metrics (no second judgement of the SQL)
+#     verdict_agreement          a judging node's LAST verdict vs the answer evaluation's;
+#                                in_scope_metrics: an answer that failed only on other metrics is
+#                                not a false pass of the node
 #   rubric:        what the Node Judge (one LLM call per question) checks, written from the
-#                  node's own prompt; omit it for code checks only
+#                  node's own prompt. Anything that compares names or text (tables / columns
+#                  exist in the retrieved schema, the cheat-sheet tables are covered, rules are
+#                  followed) goes here: the Node Judge reads the node's input / output, the
+#                  schema the product retrieved and the question's cheat sheet. It does not see
+#                  the answer verdict; the root cause of a failed answer is attributed afterwards.
 #   Paths address a node run: input.<field> / output.<field>, lists with [*]
 #   (e.g. output.entities[*].mappings[*]).
 
@@ -82,12 +87,13 @@ nodes:
       output.date_validation: [valid, out_of_range_past, out_of_range_future, NA]
     expectations:
       - {field: output.in_scope, equals: "yes", when: scenario_supported}
-    catalog_tables: [output.actual_tables]
-    covers_cheat_sheet_tables: output.actual_tables
     rubric: |
-      - selected_tables: every table needed for each entity of the question, and no redundant
-        table when one table already has all the information; NA only for a question unrelated
-        to the database.
+      - selected_tables / actual_tables: every table needed for each entity of the question, and
+        no redundant table when one table already has all the information; NA only for a
+        question unrelated to the database. Every table of the cheat sheet should be among the
+        selected tables (same table whatever its schema prefix, case or list format); a missing
+        cheat-sheet table is a failure unless another selected table holds the same information.
+      - Every selected table exists in the shortlist / retrieved schema.
       - in_scope: "yes" when the data can answer it (including values derived from columns);
         "no" for general questions unrelated to the data or questions about future dates.
       - date_validation: out_of_range_past for dates older than 3 years before current_date,
@@ -100,8 +106,6 @@ nodes:
     purpose: >-
       Extracts the entities of the question (metrics, dimensions, filters, time) and maps each
       to candidate table columns of the retrieved schema; lists missing information.
-    catalog_columns:
-      - {items: "output.entities[*].mappings[*]", table: table, column: column}
     rubric: |
       - Every meaningful entity of the question is extracted (metric, derived metric, dimension,
         categorical filter, numerical filter, temporal); user self-references (my, our
@@ -109,9 +113,11 @@ nodes:
         standalone entities.
       - entity_type is right: categorical_filter only for a concrete value written in the
         question (e.g. "UK", "Delta"), not for concept words such as market or merchant.
-      - mappings use only tables / columns of the retrieved schema, most likely first; a
-        table's default column / metric (table rules) is used unless the user asks otherwise;
-        derived metrics map to every column of their formula (calculated fields).
+      - mappings use only tables / columns of the retrieved schema (each column under the table
+        the schema lists it in), most likely first; a table's default column / metric (table
+        rules) is used unless the user asks otherwise; derived metrics map to every column of
+        their formula (calculated fields). If the retrieved schema itself looks garbled (columns
+        listed under the wrong table), say so in the reason instead of blaming the mapper.
       - The masked CM15 column is never mapped for calculations or joins.
       - missing_slots lists only truly missing metric slots; no grouping slot for a plain top-N
         request.
@@ -125,9 +131,6 @@ nodes:
     allowed_values:
       output.validation_status: [PASS, FAIL]
       output.failure_type: [invalid_or_unmapped, missing_required_info, ambiguous_entity, none]
-    catalog_columns:
-      - {items: "output.approved_mappings[*].mappings[*]", table: table, column: column}
-      - {items: "output.updated_mappings[*].mappings[*]", table: table, column: column}
     rubric: |
       - Decision: PASS when the evidence is enough to generate SQL safely (default to PASS);
         FAIL only for an invalid / unmapped meaningful entity, an ambiguity between equally
@@ -138,7 +141,8 @@ nodes:
         earlier answers (resolved_clarifications) or any reasonable interpretation resolve it;
         then the decision is wrong.
       - Corrections: a categorical entity with a matching retrieved value is mapped to that
-        exact value; corrected mappings use only schema columns.
+        exact value; approved and corrected mappings use only tables / columns of the retrieved
+        schema.
       - Clarification question (when asked): business language, no table / column names or
         field-selection wording ("which column"), 2-5 independent options without "Other" or
         "all of the above", no quotes, grounded in the context.
@@ -150,9 +154,8 @@ nodes:
     purpose: >-
       Writes one SQL query for the standalone question from the validated mappings, the
       retrieved schema and its rules, or repairs the previous SQL from the validator's feedback.
-    # The run that produced the final SQL is also scored by the answer evaluation's SQL metrics.
+    # Its last run (the SQL the product returned) is also capped by the answer's SQL metrics.
     final_answer_metrics: [semantic_correctness, rules_adherence, schema_faithfulness]
-    final_artifact_field: output.sql_query
     rubric: |
       Do NOT re-judge whether the SQL answers the question (the answer evaluation does that).
       Judge only how this node used its own input:
@@ -160,12 +163,14 @@ nodes:
         resolved clarifications (e.g. the chosen top N) instead of guessing.
       - Categorical filters use exact = / IN with the provided values (no LIKE when values were
         provided); only cg_id gets the 'DUMMY' placeholder, on every base table of each SELECT.
+      - It follows the table rules and calculated-field formulas shown in its input or the
+        retrieved schema (e.g. a currency cast rule, a metric formula, the default date column).
       - Single read-only SELECT statement, no SELECT *, no trailing semicolon.
       - A repair run (previous_sql_query and validator feedback in its input) fixes every MAJOR
         issue of the feedback with minimal changes and introduces no new problem.
 
   - id: sql_query_validator_llm_as_judge
-    # Other names the trace may use for this node (a "subgraph:" prefix is matched anyway).
+    # Other exact names the trace may use for this node (e.g. a subgraph-prefixed name).
     aliases: [sql_query_validator]
     name: SQL validator (LLM as judge)
     purpose: >-
@@ -176,12 +181,15 @@ nodes:
     verdict_agreement:
       verdict_field: output.verdict
       pass_values: [PASS]
-      artifact_field: input.sql_query
+      # A FAIL only on other metrics (e.g. relevance of the wording) is not a false pass.
+      in_scope_metrics: [semantic_correctness, rules_adherence, schema_faithfulness]
     rubric: |
       - Each issue it raised must be real given the schema, table rules and mappings it saw
         (false alarms are errors, e.g. claiming cg_id is missing when it is present).
       - It must not PASS SQL that visibly breaks a hard rule: missing or neutralised
         cg_id IN ('DUMMY'), DML, SELECT *, a column that is not in the schema, or a requested
-        metric / grain / population / time window that the SQL changes.
+        metric / grain / population / time window that the SQL changes. One effective
+        cg_id IN ('DUMMY') filter that restricts every joined table through an INNER JOIN is
+        enough.
       - Consistency: FAIL needs at least one MAJOR issue; MINOR issues alone mean PASS; a schema
         issue needs a rewritten_query.

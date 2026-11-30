@@ -1,8 +1,15 @@
-"""Code checks of one node run (D266): objective, no LLM. Each returns NodeCheck results.
+"""Code checks of one node run (D266, D272): exact facts only, no LLM and no text matching.
 
 Paths address the node run as a JSON object: ``input.x``, ``output.y``, ``output.list[*].z``
 (``[*]`` = every item of a list). A path that is absent yields no value, so a check about it is
-not applicable (a node that did not produce a field is judged by the Node Judge, not here).
+not applicable. Everything that needs names or text compared (tables, columns, rules, quotes) is
+the Node Judge's job, with the node's data, the retrieved schema and the cheat sheet shown.
+
+- node_error: the run reported an error;
+- allowed_values / expectations: a field's value equals one of the YAML's values exactly;
+- final_answer_metrics: the node's LAST run (whose output the product returned) is capped by the
+  answer evaluation's score of these metrics;
+- verdict_agreement: a judging node's LAST verdict vs this tool's verdict.
 """
 
 from __future__ import annotations
@@ -22,8 +29,6 @@ from synthetic_user.models.node_eval import (
     NodeSpec,
     NodeTrace,
 )
-from synthetic_user.models.reference import ReferencePack
-from synthetic_user.references.catalog_index import CatalogIndex
 
 _PART = re.compile(r"^([^\[\]]+)(\[\*\])?$")
 
@@ -58,10 +63,7 @@ class CheckContext:
 
     trace: NodeTrace
     supported: bool | None  # scenario capability; None = unknown
-    catalog: CatalogIndex | None
-    pack: ReferencePack | None
     evaluation: EvaluationResult | None
-    final_artifact: str | None  # the final SQL / artifact the product returned
 
 
 def _check(
@@ -72,10 +74,6 @@ def _check(
     )
 
 
-def normal_artifact(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip().rstrip(";").strip().casefold()
-
-
 def fact_holds(fact: KnownFact, run: NodeRun, ctx: CheckContext) -> bool | None:
     """True / False, or None when the fact is unknown for this question."""
     if fact is KnownFact.ALWAYS:
@@ -84,13 +82,14 @@ def fact_holds(fact: KnownFact, run: NodeRun, ctx: CheckContext) -> bool | None:
         return run.turn == 1
     if fact is KnownFact.CLARIFICATION_REPLY_TURN:
         kinds = {t.turn: t.kind for t in ctx.trace.turns}
-        return kinds.get(run.turn, "").startswith("clarification")
+        return kinds.get(run.turn) == "clarification_reply"  # trace contract v1.0 turn kind
     if ctx.supported is None:
         return None
     return ctx.supported if fact is KnownFact.SCENARIO_SUPPORTED else not ctx.supported
 
 
-def code_checks(spec: NodeSpec, run: NodeRun, ctx: CheckContext) -> list[NodeCheck]:
+def code_checks(spec: NodeSpec, run: NodeRun, ctx: CheckContext, *, last: bool) -> list[NodeCheck]:
+    """``last``: this is the node's last run in the session."""
     doc = run_document(run)
     checks: list[NodeCheck] = []
     if run.status == "error" or run.error:
@@ -114,7 +113,7 @@ def code_checks(spec: NodeSpec, run: NodeRun, ctx: CheckContext) -> list[NodeChe
         if not holds or not values:
             continue
         value = values[0]
-        ok = _same(value, expectation.equals)
+        ok = value == expectation.equals
         checks.append(
             _check(
                 f"expected:{expectation.field}",
@@ -124,145 +123,61 @@ def code_checks(spec: NodeSpec, run: NodeRun, ctx: CheckContext) -> list[NodeChe
                 str(value),
             )
         )
-    checks.extend(_catalog_checks(spec, doc, ctx))
-    checks.extend(_final_answer_checks(spec, run, doc, ctx))
+    if last:
+        checks.extend(_final_answer_checks(spec, doc, ctx))
     return checks
 
 
-def _same(value: Any, expected: Any) -> bool:
-    if isinstance(value, str) and isinstance(expected, str):
-        return value.strip().casefold() == expected.strip().casefold()
-    return bool(value == expected)
-
-
-def _catalog_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext) -> list[NodeCheck]:
-    if ctx.catalog is None:
-        return []
+def _final_answer_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext) -> list[NodeCheck]:
     checks: list[NodeCheck] = []
-    for path in spec.catalog_tables:
-        names = [str(v) for v in values_at(doc, path) if str(v).strip().upper() != "NA"]
-        unknown = [n for n in names if ctx.catalog.resolve_table(n)[0] is None]
-        if names:
-            checks.append(
-                _check(
-                    f"catalog_tables:{path}",
-                    CheckOutcome.FAILED if unknown else CheckOutcome.PASSED,
-                    f"not in the catalog: {', '.join(unknown)}"
-                    if unknown
-                    else f"{len(names)} table(s) exist in the catalog",
-                    ", ".join(unknown) or None,
-                )
-            )
-    for refs in spec.catalog_columns:
-        pairs = [
-            (str(item.get(refs.table, "")), str(item.get(refs.column, "")))
-            for item in values_at(doc, refs.items)
-            if isinstance(item, dict) and item.get(refs.column)
-        ]
-        unknown = []
-        for table_name, column_name in pairs:
-            table = ctx.catalog.resolve_table(table_name)[0]
-            if table is None or ctx.catalog.column(table, column_name) is None:
-                unknown.append(f"{table_name}.{column_name}")
-        if pairs:
-            checks.append(
-                _check(
-                    f"catalog_columns:{refs.items}",
-                    CheckOutcome.FAILED if unknown else CheckOutcome.PASSED,
-                    f"not in the catalog: {', '.join(unknown)}"
-                    if unknown
-                    else f"{len(pairs)} column reference(s) exist in the catalog",
-                    ", ".join(unknown) or None,
-                )
-            )
-    if spec.covers_cheat_sheet_tables and ctx.pack is not None and ctx.pack.tables:
-        selected = {
-            table.name.casefold()
-            for value in values_at(doc, spec.covers_cheat_sheet_tables)
-            if (table := ctx.catalog.resolve_table(str(value))[0]) is not None
-        }
-        expected = [t.name for t in ctx.pack.tables]
-        missing = [
-            name
-            for name in expected
-            if (table := ctx.catalog.resolve_table(name)[0]) is None
-            or table.name.casefold() not in selected
-        ]
+    evaluation = ctx.evaluation
+    if evaluation is None:
+        return checks
+    for metric_id in spec.final_answer_metrics:
+        result = evaluation.metrics.get(metric_id)
+        if result is None or result.status is not MetricStatus.SCORED:
+            continue
+        score = result.score if result.score is not None else 0.0
+        check = _check(
+            f"final_answer_metric:{metric_id}",
+            CheckOutcome.PASSED if score >= 1 else CheckOutcome.FAILED,
+            f"answer evaluation {metric_id} = {score:g}: {result.rationale}",
+        )
+        checks.append(check.model_copy(update={"score_cap": score}) if score < 1 else check)
+    agreement = spec.verdict_agreement
+    verdicts = values_at(doc, agreement.verdict_field) if agreement is not None else []
+    if agreement is not None and verdicts and evaluation.verdict in (Verdict.PASS, Verdict.FAIL):
+        node_pass = verdicts[0] in agreement.pass_values
+        ours_pass = evaluation.verdict is Verdict.PASS
+        label = verdict_label(node_pass, ours_pass)
+        note = ""
+        scoped = set(agreement.in_scope_metrics)
+        if label == "false_pass" and scoped and not failing_metrics(evaluation) & scoped:
+            label = "out_of_scope_fail"
+            note = " (the answer failed only on metrics this node cannot see)"
+        disagree = label in ("false_pass", "false_fail")
         checks.append(
             _check(
-                f"covers_cheat_sheet_tables:{spec.covers_cheat_sheet_tables}",
-                CheckOutcome.FAILED if missing else CheckOutcome.PASSED,
-                f"cheat-sheet table(s) not selected: {', '.join(missing)}"
-                if missing
-                else f"all {len(expected)} cheat-sheet table(s) selected",
-                ", ".join(missing) or None,
+                "verdict_agreement",
+                CheckOutcome.FAILED if disagree else CheckOutcome.PASSED,
+                f"{label}: node verdict {verdicts[0]!r}, answer evaluation "
+                f"{evaluation.verdict.value}{note}",
+                str(verdicts[0]),
             )
         )
     return checks
 
 
-def judged_artifact(run: NodeRun, field: str, trace: NodeTrace) -> list[str]:
-    """What a judge node judged: its own input field, else the latest earlier output of the same
-    field name (e.g. the sql_query of the SQL generation run just before the validator)."""
-    own = [str(v) for v in values_at(run_document(run), field)]
-    if own:
-        return own
-    name = field.rsplit(".", 1)[-1]
-    earlier = [
-        r for r in trace.node_runs if r.seq < run.seq and r.output.get(name) not in (None, "")
-    ]
-    return [str(max(earlier, key=lambda r: r.seq).output[name])] if earlier else []
-
-
-def _final_answer_checks(
-    spec: NodeSpec, run: NodeRun, doc: dict[str, Any], ctx: CheckContext
-) -> list[NodeCheck]:
-    checks: list[NodeCheck] = []
-    final = normal_artifact(ctx.final_artifact) if ctx.final_artifact else None
-    evaluation = ctx.evaluation
-    if spec.final_answer_metrics and final and evaluation is not None:
-        produced = [str(v) for v in values_at(doc, spec.final_artifact_field)]
-        if any(normal_artifact(p) == final for p in produced):
-            for metric_id in spec.final_answer_metrics:
-                result = evaluation.metrics.get(metric_id)
-                if result is None or result.status is not MetricStatus.SCORED:
-                    continue
-                score = result.score if result.score is not None else 0.0
-                check = _check(
-                    f"final_answer_metric:{metric_id}",
-                    CheckOutcome.PASSED if score >= 1 else CheckOutcome.FAILED,
-                    f"answer evaluation {metric_id} = {score:g}: {result.rationale}",
-                )
-                checks.append(check.model_copy(update={"score_cap": score}) if score < 1 else check)
-    agreement = spec.verdict_agreement
-    if (
-        agreement is not None
-        and final
-        and evaluation is not None
-        and evaluation.verdict
-        in (
-            Verdict.PASS,
-            Verdict.FAIL,
-        )
-    ):
-        judged = judged_artifact(run, agreement.artifact_field, ctx.trace)
-        verdicts = values_at(doc, agreement.verdict_field)
-        if verdicts and any(normal_artifact(j) == final for j in judged):
-            node_pass = str(verdicts[0]).strip().casefold() in {
-                v.casefold() for v in agreement.pass_values
-            }
-            ours_pass = evaluation.verdict is Verdict.PASS
-            label = verdict_label(node_pass, ours_pass)
-            checks.append(
-                _check(
-                    "verdict_agreement",
-                    CheckOutcome.PASSED if node_pass == ours_pass else CheckOutcome.FAILED,
-                    f"{label}: node verdict {verdicts[0]!r}, answer evaluation "
-                    f"{evaluation.verdict.value}",
-                    str(verdicts[0]),
-                )
-            )
-    return checks
+def failing_metrics(evaluation: EvaluationResult) -> set[str]:
+    """Metrics the answer failed on: scored below 1, or with a proven finding (not exempted,
+    not unresolved)."""
+    scored = {
+        metric_id
+        for metric_id, result in evaluation.metrics.items()
+        if result.status is MetricStatus.SCORED and (result.score or 0.0) < 1
+    }
+    found = {f.category for f in evaluation.findings if f.exempted_by is None and not f.unresolved}
+    return scored | found
 
 
 def verdict_label(node_pass: bool, ours_pass: bool) -> str:

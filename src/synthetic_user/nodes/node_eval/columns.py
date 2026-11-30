@@ -1,8 +1,10 @@
 """Per-question node columns (D267): the same values in the results table's "Node details"
 view and in results.csv downloaded with node details; absent otherwise (the CSV is unchanged).
 
-Per question: ``node_trace`` (ok / unavailable + why), ``first_failing_node`` and, per
-evaluated node in the node information's order, ``node_<id>_score`` and ``node_<id>_reason``.
+Per question: ``node_trace`` (ok / unavailable + why), the attribution (D271:
+``root_cause_node`` of a failed answer or why none, ``node_minor_defects``, ``node_review``)
+and, per evaluated node in the node information's order, ``node_<id>_score`` and
+``node_<id>_reason``.
 A node that ran several times (e.g. entity validation before and after a clarification) shows
 its worst run; the reason is given only when that run scored below 1 or was not decided.
 """
@@ -25,7 +27,12 @@ INHERITED_NOTE = " [inherited: its input was already wrong]"
 
 def node_columns(report: NodeEvaluationReport) -> list[tuple[str, str]]:
     """(key, label) of every node column, in display order."""
-    columns = [("node_trace", "Node trace"), ("first_failing_node", "First failing node")]
+    columns = [
+        ("node_trace", "Node trace"),
+        ("root_cause_node", "Root cause node"),
+        ("node_minor_defects", "Minor node defects"),
+        ("node_review", "Node review flags"),
+    ]
     for node in report.nodes:
         columns.append((f"node_{node.node}_score", f"{node.name} score"))
         columns.append((f"node_{node.node}_reason", f"{node.name} reason"))
@@ -43,7 +50,9 @@ def _row(question: QuestionNodeEvaluation, nodes: Sequence[str]) -> dict[str, st
         row["node_trace"] = f"unavailable: {question.trace_note or 'no trace'}"
         return row
     row["node_trace"] = "ok"
-    row["first_failing_node"] = question.first_failing_node or ""
+    row["root_cause_node"] = question.root_cause_node or question.attribution_note or ""
+    row["node_minor_defects"] = "; ".join(question.minor_defects)
+    row["node_review"] = "; ".join(question.review_flags)
     for node in nodes:
         runs = [r for r in question.runs if r.node == node]
         if not runs:

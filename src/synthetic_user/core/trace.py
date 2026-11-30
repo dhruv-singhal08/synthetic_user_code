@@ -49,6 +49,7 @@ class RunLog:
         self.max_field_chars = max_field_chars
         self._file: IO[str] = path.open("a", encoding="utf-8")
         self._seq = 0
+        self.llm_calls = 0
         self._started = time.perf_counter()
         self.write_text(
             f"\n{'=' * 100}\n{_now()}  run {run_id}  step {step} STARTED\n{'=' * 100}\n"
@@ -65,7 +66,8 @@ class RunLog:
     def close(self) -> None:
         took = time.perf_counter() - self._started
         self.write_text(
-            f"{_now()}  step {self.step} FINISHED ({took:.1f} s, {self._seq} call(s))\n"
+            f"{_now()}  step {self.step} FINISHED ({took:.1f} s, {self.llm_calls} LLM call(s), "
+            f"{self._seq} log entries)\n"
         )
         self._file.close()
 
@@ -162,6 +164,7 @@ def record_llm_call(
     if log is None:
         return
     seq = log.next_seq()
+    log.llm_calls += 1
     purpose = _purpose.get()
     what = f"{purpose[0]} attempt {purpose[1]}" if purpose else method
     head = _head(log, seq, "LLM CALL", f"{what} · {model} · {latency_ms:.0f} ms")
@@ -229,15 +232,25 @@ def record_node_trace(
 
 
 def record_node_api(
-    *, url: str, header_names: list[str], status: int | None, body: Any, error: str | None
+    *,
+    method: str = "GET",
+    url: str,
+    header_names: list[str],
+    request: str | None = None,
+    status: int | None,
+    body: Any,
+    error: str | None,
 ) -> None:
-    """A NODE API block (D266): one GET of the product's node trace / raw log API."""
+    """A NODE API block (D266): one call of the product's node trace / raw log API."""
     log = _log.get()
     if log is None:
         return
     headers = ", ".join(header_names) or "none"
     outcome = f"HTTP {status}" if status is not None else "failed"
-    parts = [_head(log, log.next_seq(), "NODE API", f"GET {url} · {outcome} · headers: {headers}")]
+    head = f"{method} {url} · {outcome} · headers: {headers}"
+    parts = [_head(log, log.next_seq(), "NODE API", head)]
+    if request is not None:
+        parts.append(_section("REQUEST BODY", request))
     parts.append(_section("ERROR", error) if error else _section("RESPONSE", body))
     log.write_text("".join(parts))
 

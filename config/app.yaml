@@ -57,7 +57,9 @@ evaluation:
   node_evaluation:            # node accuracy + RCA (D266): only when a run turns it on
     max_node_chars: 6000     # per node run input / output sent to the Node Judge
     max_raw_log_chars: 150000  # per raw session log sent to one RCA call (after de-duplication)
-    max_concurrency: 4       # node-trace / raw-log API calls at once
+    max_concurrency: 2       # node-trace / raw-log API calls at once
+    api_retries: 2           # trace API timeout / connection error / HTTP 429, 5xx: retry
+    api_retry_wait_seconds: 5  # wait before retry n = this x n (other questions keep going)
   artifact_max_chars: 8000   # max characters per artifact / chunk / tool trace sent to a judge
   max_custom_metrics: 20     # custom metrics per run (free text + workbook rows)
   max_custom_metric_chars: 2000

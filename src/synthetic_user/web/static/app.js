@@ -463,7 +463,7 @@ function renderNodeConnection() {
   $("#node-connect").disabled = !state.runId || state.busy || !(url || state.nodeContractFile);
   $("#node-disconnect").disabled = !state.runId || state.busy || !conn;
   $("#node-conn-note").textContent = !state.runId ? "Start the run first."
-    : conn ? `Node trace: ${conn.eval_url}${conn.raw_url ? ` · raw log: ${conn.raw_url}` : " · no raw log (RCA unavailable)"} · contract ${conn.contract_file}`
+    : conn ? `Node traces: ${conn.batch_url ? `POST ${conn.batch_url} (${conn.batch_size} sessions per call)` : conn.eval_url}${conn.raw_url ? ` · raw log: ${conn.raw_url}` : " · no raw log (RCA unavailable)"} · contract ${conn.contract_file}`
       : "Enter the node API URL (e.g. http://127.0.0.1:8010), optionally upload its contract, then Connect.";
 }
 
@@ -475,7 +475,7 @@ async function connectNodes() {
     const body = await api(`/api/runs/${encodeURIComponent(state.runId)}/node-connection`, { method: "POST", body: form });
     state.run = body.state;
     setNodeContractFile(null);
-    log(`Node trace API connected: ${state.run.node_connection.eval_url}`);
+    log(`Node trace API connected: ${state.run.node_connection.batch_url || state.run.node_connection.eval_url}`);
     toast("Node trace API connected");
   });
 }
@@ -514,7 +514,7 @@ function renderNodeSettings() {
     : !nodeOn() ? (state.nodeCatalogText ? "Off · node information saved (kept for later)." : "Off.")
       : !nodeConnection() ? "On · now connect the node trace API on the Product connection page (URL + contract)."
       : r ? `On · last node evaluation ${new Date(r.created_at).toLocaleString()} · ${r.questions.length} question(s)`
-        : done().has("evaluate") ? "On · press Run node evaluation (the next Evaluate step also runs it)." : "On · runs automatically after the Evaluate step.";
+        : done().has("evaluate") ? "On · press Run node evaluation (Run page card 5 or the report)." : "On · after the Evaluate step, press Run node evaluation (it is not part of Run all).";
 }
 
 async function postNodes(enabled) {
@@ -606,12 +606,13 @@ function renderNodes() {
   const missing = r.questions.length - traced.length;
   const agreement = Object.entries(r.verdict_agreement || {}).map(([node, c]) => {
     const name = (r.nodes.find((n) => n.node === node) || { name: node }).name;
-    return `${name} vs answer evaluation: agrees ${(c.agree_pass || 0) + (c.agree_fail || 0)} · false pass ${c.false_pass || 0} · false fail ${c.false_fail || 0}`;
+    return `${name} vs answer evaluation: agrees ${(c.agree_pass || 0) + (c.agree_fail || 0)} · false pass ${c.false_pass || 0} · false fail ${c.false_fail || 0}${c.out_of_scope_fail ? ` · answer failed outside its scope ${c.out_of_scope_fail}` : ""}`;
   });
   $("#nodes-sub").replaceChildren(...[
     el("b", { text: `${traced.length} of ${plural(r.questions.length, "question")} traced` }),
     el("span", { text: `evaluated ${when(r.created_at)}` }),
-    missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace (hover for why)` }) : null,
+    r.node_information_hash ? el("span", { class: "muted", title: "Fingerprint of the node instructions this evaluation used (also in run.log). If it changes after you edit the file, the new version was used.", text: `node instructions ${r.node_information_hash}` }) : null,
+    missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace: not judged, left out of every figure (hover for why)` }) : null,
     ...agreement.map((t) => el("span", { text: t })),
     Object.keys(r.unmatched_nodes || {}).length ? el("span", {
       class: "muted",
@@ -619,10 +620,27 @@ function renderNodes() {
       text: `Not evaluated (in traces): ${Object.entries(r.unmatched_nodes).map(([n, c]) => `${n} (${c})`).join(" · ")}`,
     }) : null,
   ].filter(Boolean));
-  // Where failures start: the first node that failed on its own, per question.
-  const starts = r.nodes.filter((n) => n.first_failure > 0).sort((a, b) => b.first_failure - a.first_failure);
-  $("#node-starts").replaceChildren(...(starts.length ? [el("span", { text: "Where failures start:" }),
-    ...starts.map((n) => el("span", { class: "chip", title: `${n.first_failure} question(s) first fail at ${n.name}`, text: `${n.name} · ${n.first_failure}` }))] : []));
+  // Root causes: per failed answer, the earliest node that scored 0 on its own (D271).
+  const roots = r.nodes.filter((n) => n.root_causes > 0).sort((a, b) => b.root_causes - a.root_causes);
+  const unattributed = traced.filter((q) => q.answer_failed && !q.root_cause_node);
+  const flagged = traced.filter((q) => (q.review_flags || []).length);
+  const chips = [...roots.map((n) => {
+    const ids = traced.filter((q) => q.root_cause_node === n.node).map((q) => q.question_id);
+    const chip = el("button", { class: "chip", type: "button", title: `${n.root_causes} failed answer(s) start at ${n.name}: show them`, text: `${n.name} · ${n.root_causes}` });
+    chip.addEventListener("click", () => filterToQuestions(ids, `root cause ${n.name}`));
+    return chip;
+  })];
+  if (unattributed.length) {
+    const chip = el("button", { class: "chip", type: "button", title: unattributed.map((q) => `${q.question_id}: ${q.attribution_note}`).join("\n"), text: `Unattributed · ${unattributed.length}` });
+    chip.addEventListener("click", () => filterToQuestions(unattributed.map((q) => q.question_id), "failed answers with no root-cause node"));
+    chips.push(chip);
+  }
+  if (flagged.length) {
+    const chip = el("button", { class: "chip issues-warn", type: "button", title: flagged.map((q) => `${q.question_id}: ${q.review_flags.join("; ")}`).join("\n"), text: `Needs review · ${flagged.length}` });
+    chip.addEventListener("click", () => filterToQuestions(flagged.map((q) => q.question_id), "node / answer conflicts to review"));
+    chips.push(chip);
+  }
+  $("#node-starts").replaceChildren(...(chips.length ? [el("span", { text: "Root cause of failed answers:" }), ...chips] : []));
   const topReason = (node) => {
     const counts = {};
     for (const q of traced) for (const x of q.runs) if (x.node === node && x.score != null && x.score < 1 && !x.inherited) counts[x.reason] = (counts[x.reason] || 0) + 1;
@@ -631,9 +649,9 @@ function renderNodes() {
   };
   const head = [["Node", "", ""], ["Pass rate", "", "Runs scoring 1 / runs scored"], ["Scored", "num", "Node runs scored"], ["Failed", "num", "Runs below 1 that failed on their own"],
     ["Inherited", "num", "Runs below 1 only because their input was already wrong"], ["Undecided", "num", "Runs the Node Judge could not decide"],
-    ["Not run", "num", "Questions where the node did not run"], ["First fail", "num", "Questions whose first own failure is this node"]];
+    ["Not run", "num", "Questions where the node did not run"], ["Root cause", "num", "Failed answers whose earliest own score-0 node is this one"]];
   $("#nodes-table thead").replaceChildren(el("tr", {}, head.map(([h, c, t]) => el("th", { class: c || null, title: t || null, text: h }))));
-  const maxFirst = Math.max(0, ...r.nodes.map((n) => n.first_failure));
+  const maxRoot = Math.max(0, ...r.nodes.map((n) => n.root_causes || 0));
   $("#nodes-table tbody").replaceChildren(...r.nodes.map((n) => {
     const failing = traced.filter((q) => q.runs.some((x) => x.node === n.node && x.score != null && x.score < 1 && !x.inherited)).map((q) => q.question_id);
     const name = failing.length ? el("button", { class: "link-btn", type: "button", title: "Show the questions where this node failed", text: n.name }) : el("span", { text: n.name });
@@ -641,13 +659,13 @@ function renderNodes() {
     const rate = n.pass_rate == null ? el("span", { class: "muted", text: "—" })
       : el("div", { class: "node-rate" }, el("div", { class: `meter ${n.pass_rate >= 1 ? "good" : n.pass_rate <= 0 ? "bad" : ""}` }, el("div", { style: `width:${Math.max(n.pass_rate * 100, n.pass_rate > 0 ? 2 : 0)}%` })), el("b", { text: pct(n.pass_rate) }));
     const reason = topReason(n.node);
-    return el("tr", { class: n.first_failure && n.first_failure === maxFirst ? "first-fail" : null },
+    return el("tr", { class: n.root_causes && n.root_causes === maxRoot ? "first-fail" : null },
       el("td", {}, name, el("div", { class: "issue-bug-meta", text: n.node }),
         reason ? el("div", { class: "node-reason clamp", title: reason, text: `Most common failure: ${reason}` }) : null),
       el("td", {}, rate),
       el("td", { class: "num", text: String(n.runs_scored) }), el("td", { class: "num", text: String(n.failed_own) }),
       el("td", { class: "num", text: String(n.inherited) }), el("td", { class: "num", text: String(n.inconclusive) }),
-      el("td", { class: "num", text: String(n.questions_not_run) }), el("td", { class: "num", text: String(n.first_failure) }));
+      el("td", { class: "num", text: String(n.questions_not_run) }), el("td", { class: "num", text: String(n.root_causes || 0) }));
   }));
 }
 
@@ -700,8 +718,12 @@ function nodeSections(questionId) {
   const out = [];
   const q = state.nodeReport && state.nodeReport.questions.find((x) => x.question_id === questionId);
   if (q) {
-    const body = q.trace_status !== "ok" ? [callout("warn", "No node trace.", q.trace_note || "")]
-      : [kvList([["First failing node", q.first_failing_node || "none"], ["Did not run", q.not_run.join(", ") || "—"], ...(q.judge_note ? [["Node Judge", q.judge_note]] : [])]),
+    const answer = q.answer_failed === true ? "failed" : q.answer_failed === false ? "passed" : "not decided";
+    const body = q.trace_status !== "ok" ? [callout("warn", "No node trace: not judged.", q.trace_note || "")]
+      : [kvList([["Answer", answer], ["Root cause node", q.root_cause_node || q.attribution_note || "—"],
+        ["Minor node defects", (q.minor_defects || []).join(", ") || "—"],
+        ...((q.review_flags || []).length ? [["Needs review", q.review_flags.join("; ")]] : []),
+        ["Did not run", q.not_run.join(", ") || "—"], ...(q.judge_note ? [["Node Judge", q.judge_note]] : [])]),
         ...q.runs.map((r) => el("details", { class: "raw" },
           el("summary", { text: `${r.node}#${r.run} · ${r.score == null ? human(r.status) : `score ${r.score}`}${r.inherited ? " (inherited)" : ""} · ${r.reason}` }),
           el("ul", {}, r.checks.map((c) => el("li", { text: `[${c.source}] ${c.check}: ${c.outcome} - ${c.detail}${c.evidence ? ` (“${c.evidence}”)` : ""}` })))))];
@@ -1518,7 +1540,7 @@ function nodeCell(key, value) {
     if (value && !Number.isNaN(n)) return el("td", { class: "num nowrap" }, scoreChip(String(n), true), value.includes("runs") ? el("small", { class: "muted", text: ` ${value.slice(value.indexOf("("))}` }) : null);
     return el("td", { class: "nowrap muted", text: value });
   }
-  if (key === "first_failing_node") return el("td", { class: "nowrap", text: value });
+  if (key === "root_cause_node" && !value.startsWith("unattributed")) return el("td", { class: "nowrap", text: value });
   return value ? el("td", { class: "wide" }, el("div", { class: "clamp", title: value, text: value })) : el("td", {});
 }
 

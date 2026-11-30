@@ -173,7 +173,11 @@ class NodeEvaluationSettings(_Section):
     # Characters of a session's raw log (after de-duplication) sent to one RCA call.
     max_raw_log_chars: int = Field(default=150_000, ge=5_000)
     # Node-trace / raw-log API calls at once.
-    max_concurrency: int = Field(default=4, ge=1, le=32)
+    max_concurrency: int = Field(default=2, ge=1, le=32)
+    # A trace API call that timed out, failed to connect or returned HTTP 429 / 5xx is retried
+    # this many times, waiting api_retry_wait_seconds x attempt number before each retry.
+    api_retries: int = Field(default=2, ge=0, le=10)
+    api_retry_wait_seconds: float = Field(default=5, ge=0, le=300)
 
 
 class EvaluationSettings(_Section):

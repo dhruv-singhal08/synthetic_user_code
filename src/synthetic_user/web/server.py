@@ -427,6 +427,15 @@ def create_app(
             logger=get_run_logger("synthetic_user.web", run_id),
         )
 
+    def node_client(api: TraceApi) -> NodeTraceClient:
+        node_settings = settings.evaluation.node_evaluation
+        return NodeTraceClient(
+            api,
+            transport,
+            retries=node_settings.api_retries,
+            wait_seconds=node_settings.api_retry_wait_seconds,
+        )
+
     def node_setup(run_id: str, state: Any) -> tuple[NodeCatalog, TraceApi]:
         """The run's node information and its connected node API (or the reason it cannot run)."""
         catalog = workspace.node_catalog(run_id)
@@ -483,7 +492,7 @@ def create_app(
         state = workspace.state(check_run_id(run_id))
         catalog, api = node_setup(run_id, state)
         report = await node_pipeline(run_id, state).evaluate_nodes(
-            run_id, workspace.load_inputs(run_id), catalog, NodeTraceClient(api, transport)
+            run_id, workspace.load_inputs(run_id), catalog, node_client(api)
         )
         return {
             "state": state.model_dump(mode="json"),
@@ -499,7 +508,7 @@ def create_app(
         if api.raw_url is None:
             raise ConfigError("The node API contract has no raw_url (raw session log)")
         report = await node_pipeline(run_id, state).analyse_failures(
-            run_id, catalog, NodeTraceClient(api, transport)
+            run_id, catalog, node_client(api)
         )
         return {
             "state": state.model_dump(mode="json"),
@@ -699,17 +708,8 @@ def create_app(
                 "accuracy": evaluate_step.kpis.accuracy,
                 "task_success_rate": evaluate_step.kpis.task_success_rate,
             }
-            node_catalog = workspace.node_catalog(run_id) if state.node_evaluation else None
-            if node_catalog is not None:  # optional (D266): only when the run turned it on
-                workspace.mark_done(state, step)  # the answer evaluation is complete already
-                node_api = workspace.node_trace_api(state, node_catalog)
-                if node_api is None:
-                    detail["node_evaluation_skipped"] = "node trace API not connected"
-                else:
-                    node_report = await pipeline.evaluate_nodes(
-                        run_id, inputs, node_catalog, NodeTraceClient(node_api, transport)
-                    )
-                    detail["node_evaluation_questions"] = len(node_report.questions)
+            # Node evaluation never runs here (D273: not part of "Run all"): only from its own
+            # button (Run page card 5 / report), after the answers are evaluated.
 
         state = workspace.mark_done(state, step)
         return {

@@ -4,9 +4,9 @@ A question is analysed when its answer evaluation FAILED, the product errored or
 a supported request was declined / not answered. Per question: fetch the session's raw log
 (``trace_api.raw_url``), condense it (``condense.py``), and make ONE call that returns the
 causal chain from the node where the failure began, the owner (product / test question /
-evaluator / infrastructure) and the fix. Code checks the chain: known node names, root = first
-step, every evidence an exact quote from the log (bounded retry). A failure is recorded per
-question, never raised; nothing in the evaluation changes.
+evaluator / infrastructure) and the fix. Code checks only the reply's shape: node names exactly
+as listed, root = first step (bounded retry); quotes are not text-matched in code (D272). A
+failure is recorded per question, never raised; nothing in the evaluation changes.
 """
 
 from __future__ import annotations
@@ -24,12 +24,11 @@ from synthetic_user.adapters.node_trace import NodeTraceClient, NodeTraceError
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import LLMOutputValidationError, LLMProviderError
 from synthetic_user.core.trace import record_node_trace, trace_subject
-from synthetic_user.guidance.structurer import compact
 from synthetic_user.llm.base import LLMClient
 from synthetic_user.llm.structured import generate_structured
 from synthetic_user.models.base import NonEmptyStr, StrictModel
-from synthetic_user.models.evaluation import EvaluationResult, Verdict
-from synthetic_user.models.execution import ExecutionRecord, ProductOutcome, ResponseClassification
+from synthetic_user.models.evaluation import EvaluationResult
+from synthetic_user.models.execution import ExecutionRecord
 from synthetic_user.models.node_eval import (
     NodeCatalog,
     QuestionNodeEvaluation,
@@ -40,7 +39,8 @@ from synthetic_user.models.node_eval import (
     RcaStep,
 )
 from synthetic_user.models.question import QuestionCase
-from synthetic_user.models.scenario import CapabilityClassification, Scenario
+from synthetic_user.models.scenario import Scenario
+from synthetic_user.nodes.node_eval.attribution import answer_failed
 from synthetic_user.nodes.node_eval.judge_prompt import bounded_json
 from synthetic_user.nodes.rca.condense import CondensedLog, condense
 from synthetic_user.nodes.rca.prompt import PROMPTS, RcaContext, build_rca_prompt
@@ -80,31 +80,20 @@ class RcaDraft(StrictModel):
 
 def needs_rca(case: RcaCase) -> bool:
     """Failed, errored / timed out, or a supported request not answered."""
-    outcome = case.execution.outcome
-    if outcome in (ProductOutcome.ERROR, ProductOutcome.TIMEOUT):
-        return True
-    evaluation = case.evaluation
-    if evaluation is not None and evaluation.verdict is Verdict.FAIL:
-        return True
-    supported = case.scenario.capability is CapabilityClassification.SUPPORTED
-    unanswered = outcome is ProductOutcome.DENIED or (
-        evaluation is not None
-        and evaluation.response_classification is ResponseClassification.UNABLE_TO_ANSWER
-    )
-    return supported and unanswered
+    return answer_failed(case.execution, case.evaluation, case.scenario) is True
 
 
-def rca_problems(draft: RcaDraft, nodes: Sequence[str], source: str) -> list[str]:
+def rca_problems(draft: RcaDraft, nodes: Sequence[str]) -> list[str]:
+    """Shape of the reply only (D272): a chain whose nodes are names from the session (exact) and
+    whose root is its first step. The quotes are the model's, not compared in code."""
     problems: list[str] = []
     if not draft.causal_chain:
         return [PROMPTS.text("empty_chain")]
-    known = {n.casefold() for n in (*nodes, *SPECIAL_NODES)}
+    known = {*nodes, *SPECIAL_NODES}
     for index, step in enumerate(draft.causal_chain, start=1):
-        if step.node.casefold() not in known:
+        if step.node not in known:
             problems.append(PROMPTS.text("unknown_node", index=index, node=step.node))
-        if compact(step.evidence) not in source:
-            problems.append(PROMPTS.text("evidence_not_found", index=index))
-    if draft.root_cause_node.casefold() != draft.causal_chain[0].node.casefold():
+    if draft.root_cause_node != draft.causal_chain[0].node:
         problems.append(PROMPTS.text("root_not_first"))
     return problems
 
@@ -178,7 +167,6 @@ class RootCauseAnalyst:
         log = condense(raw, self._max_log)
         nodes = await self._node_names(execution.session_id)
         context = self._context(case, nodes_eval)
-        source = compact(log.text)
         system, user = build_rca_prompt(context, log, nodes)
         try:
             async with self._calls:
@@ -189,7 +177,7 @@ class RootCauseAnalyst:
                         user,
                         RcaDraft,
                         max_retries=self._settings.llm.max_validation_retries,
-                        post_validate=lambda d: rca_problems(d, nodes, source),
+                        post_validate=lambda d: rca_problems(d, nodes),
                         cumulative_feedback=True,
                     )
         except (LLMOutputValidationError, LLMProviderError) as exc:
@@ -250,8 +238,10 @@ class RootCauseAnalyst:
                 + f" - {r.reason}"
                 for r in nodes_eval.runs
             )
-            if nodes_eval.first_failing_node:
-                node_text += f"\nFirst failing node: {nodes_eval.first_failing_node}"
+            if nodes_eval.root_cause_node:
+                node_text += f"\nRoot cause node (node evaluation): {nodes_eval.root_cause_node}"
+            elif nodes_eval.attribution_note:
+                node_text += f"\nNode evaluation: {nodes_eval.attribution_note}"
         return RcaContext(
             question=case.question.utterance,
             turns="; ".join(f"{t.role.value} {t.kind.value}: {t.message}" for t in execution.turns)

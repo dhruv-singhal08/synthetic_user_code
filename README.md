@@ -472,27 +472,36 @@ failed questions. Off by default; it never changes the answer evaluation, its sc
      `run`, `turn`, `status`, `error`, `input`, `output` (unknown fields are ignored);
    - `raw_url`: the full raw session log (RCA only).
 
-   The node instructions hold `nodes`: per node its code checks (`allowed_values`, `expectations` on known facts,
-     `catalog_tables` / `catalog_columns`, `covers_cheat_sheet_tables`, `final_answer_metrics`,
-     `verdict_agreement`) and the `rubric` the Node Judge applies, written from the node's prompt.
-2. **Node accuracy** runs after the Evaluate step (or "Run node evaluation"): per question the
-   trace is fetched by the recorded session id; code checks first (a failed one scores 0), then
+   The node instructions hold `nodes`: per node (id / aliases = exact trace names) its code
+   checks, exact values only (`allowed_values`, `expectations` on known facts,
+   `final_answer_metrics`, `verdict_agreement`), and the `rubric` the Node Judge applies, written
+   from the node's prompt. Anything that compares names or text (tables / columns in the
+   retrieved schema, cheat-sheet coverage, rules) is a rubric point: the Node Judge reads the
+   node's data, the retrieved schema and the cheat sheet; code does no text matching (D272).
+2. **Node accuracy** runs when you press "Run node evaluation" after the Evaluate step (never
+   from Run all): the traces are fetched by the recorded session ids, in batches when the node
+   API contract has `batch` (POST, `max_sessions` per call, 180 s timeout); code checks first (a failed one scores 0), then
    ONE Node Judge call for the rubric nodes (evidence must be an exact quote; a node wrong only
    because of its input is *inherited*). Report: pass rate per node, own failures, inherited,
-   did not run, first failing node, and the validator's verdict agreement with the answer
-   evaluation (agree / false pass / false fail). Stored in `node_evaluation.json`.
+   did not run, and the validator's verdict agreement with the answer evaluation (agree /
+   false pass / false fail / failed outside its scope). The Node Judge does not see the answer
+   verdict; afterwards, in code, a failed answer gets its *root cause node* (earliest own
+   score-0 run, else "unattributed" with the nodes not evaluated as candidates), other own
+   failures are *minor defects*, and a passed answer with a node scoring 0 is flagged for
+   review. Stored in `node_evaluation.json`.
 3. **Run RCA** (report page) analyses each failed, errored / timed out, or unanswered supported
    question from its raw log (repeated long text de-duplicated, then bounded with a cut note):
    causal chain from the node where it began, each step with an exact log quote, owner
    (product / test_question / evaluator / infrastructure) and a fix. Stored in `rca.json`.
 
 Results table: the **Node details** toggle (shown once node evaluation ran) adds per question
-`node_trace`, `first_failing_node` and per node its score and, below 1, the reason (worst run);
+`node_trace`, `root_cause_node`, minor defects, review flags and per node its score and, below 1,
+the reason (worst run);
 with it on, the results.csv download carries the same columns (`?nodes=true`); off = unchanged.
 
 A missing trace / raw log or a failed LLM call is recorded per question, never fatal. A new
 evaluation deletes both files. Tunables: `evaluation.node_evaluation` (`max_node_chars`,
-`max_raw_log_chars`, `max_concurrency`).
+`max_raw_log_chars`, `max_concurrency`, `api_retries`, `api_retry_wait_seconds`).
 
 ## Evaluation guidance (optional, D237)
 

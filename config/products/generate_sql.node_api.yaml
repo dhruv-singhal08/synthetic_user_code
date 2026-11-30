@@ -4,11 +4,17 @@
 #   URL field: the API's address, e.g. http://127.0.0.1:8010 (it wins over the URLs below:
 #              their paths are joined to it, as the product URL field wins over options.url)
 #   Contract:  this file (or "Use the example contract", which is this same content)
-# It is called only after the answers are evaluated (node evaluation, RCA), never during Execute.
+# It is called only when you press Run node evaluation / Run RCA (not by Run all), never during
+# Execute.
 #
-# THE SESSION APIs (plain GET, no auth for now; {session_id} = the session_id the
-#   adapter sent with the question, recorded on every execution)
-#   eval_url -> evaluation contract v1.0 (JSON):
+# THE SESSION APIs (no auth for now; {session_id} = the session_id the adapter sent with the
+#   question, recorded on every execution)
+#   batch (POST, used for node evaluation when given): body = batch.body + {session_ids: [...]}
+#     (at most max_sessions per call; node_evaluation.max_concurrency calls at once in the app
+#     config) -> {"requested": n, "status_counts": {...}, "results": [<trace>, ...]}; each trace
+#     is found by its own "session_id"; a session missing from "results" is unavailable.
+#   eval_url (GET) -> one session's trace (used when there is no batch, and by RCA for the
+#     session's node names). <trace> = evaluation contract v1.0 (JSON):
 #     {"contract_version": "1.0", "session_id": "...", "status": "complete",
 #      "current_date": "YYYY-MM-DD",
 #      "turns": [{"turn": 1, "kind": "question" | "clarification_reply", "text": "..."}],
@@ -22,14 +28,21 @@
 #                     "input": {...node's own inputs}, "output": {...node's own outputs}}]}
 #     status other than "complete" (or HTTP != 200) = trace unavailable for that question
 #     (recorded, never fatal). Unknown fields are ignored.
-#   raw_url -> the full raw session log (any JSON or text); used only by RCA. Repeated long
+#   raw_url (GET) -> the full raw session log (any JSON or text); used only by RCA. Repeated long
 #     texts (schema DDL, rules) are de-duplicated before the RCA call
 #     (evaluation.node_evaluation.max_raw_log_chars in the app config bounds the rest).
-#
+#   A timeout, connection error or HTTP 408 / 429 / 5xx is retried
+#   (evaluation.node_evaluation.api_retries / api_retry_wait_seconds in the app config).
 #
 type: node_trace_api
+batch:
+  url: "/sessions/eval/batch"
+  session_ids_field: session_ids
+  body: {include_schemas: true}
+  results_field: results
+  max_sessions: 5              # sessions per call (raise it if the API answers fast enough)
 eval_url: "/sessions/{session_id}/eval?include_schemas=true&include_trace=false"
 raw_url: "/sessions/{session_id}?view=raw&max_chars=0&include_input_state=false"
-timeout_seconds: 60            # per call
+timeout_seconds: 180           # per call (a batch of traces can take minutes to build)
 ssl_verify: true               # false only for a test server with a self-signed certificate
 headers: {}                    # e.g. {Authorization: "Bearer ..."} when the API needs auth later

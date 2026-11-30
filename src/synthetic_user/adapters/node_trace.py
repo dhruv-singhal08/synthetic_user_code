@@ -1,14 +1,19 @@
-"""The product's session APIs for node evaluation and RCA (D266): one GET per session.
+"""The product's session APIs for node evaluation and RCA (D266, D273).
 
-``eval_url`` returns the node trace (evaluation contract v1.0); ``raw_url`` the full raw log.
-Both are plain GETs with ``{session_id}`` filled in (headers optional, no auth by default). A
-failure is a ``NodeTraceError`` with the reason; the caller records it per question.
+Node traces (evaluation contract v1.0) come in batches when the contract has ``batch``: ONE POST
+of ``{**body, session_ids_field: [ids]}`` returns ``{results_field: [trace, ...]}``, each trace
+found by its own ``session_id``; else one GET of ``eval_url`` per session. ``raw_url`` returns a
+session's full raw log (RCA). ``{session_id}`` is filled in; headers optional, no auth by default.
+A timeout, connection error or HTTP 408 / 429 / 5xx is retried (``retries``, waiting
+``wait_seconds`` x attempt; D271). A failure is a ``NodeTraceError`` (or, for one session of a
+batch, its reason); the caller records it per question (never as a judged question).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import quote
 
 from synthetic_user.adapters.http_common import HttpRequest, HttpResult, host
@@ -22,6 +27,7 @@ Transport = Callable[[HttpRequest], Awaitable[HttpResult]]
 MAX_ERROR_BODY_CHARS = 300
 # Characters of a raw session log shown in run.log (the RCA call's condensed log is logged too).
 RAW_PREVIEW_CHARS = 3_000
+_RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
 class NodeTraceError(ProductAdapterError):
@@ -29,59 +35,166 @@ class NodeTraceError(ProductAdapterError):
 
 
 class NodeTraceClient:
-    def __init__(self, api: TraceApi, transport: Transport | None = None) -> None:
+    def __init__(
+        self,
+        api: TraceApi,
+        transport: Transport | None = None,
+        *,
+        retries: int = 0,
+        wait_seconds: float = 0,
+    ) -> None:
         self._api = api
         self._transport = transport or urllib_transport
+        self._retries = retries
+        self._wait_seconds = wait_seconds
 
     @property
     def has_raw_log(self) -> bool:
         return self._api.raw_url is not None
 
+    @property
+    def batch_size(self) -> int:
+        """Sessions per node-trace call (1 without a batch API)."""
+        return self._api.batch.max_sessions if self._api.batch is not None else 1
+
     async def node_trace(self, session_id: str) -> NodeTrace:
-        body = await self._get(self._api.eval_url, session_id, preview=False)
+        """One session's node trace (eval_url, else a batch of one)."""
+        if self._api.eval_url is None:
+            result = (await self.node_traces([session_id]))[session_id]
+            if isinstance(result, str):
+                raise NodeTraceError(result)
+            return result
+        url = self._api.eval_url.replace("{session_id}", quote(session_id, safe=""))
+        text = await self._call("GET", url, None, preview=False)
         try:
-            trace = NodeTrace.model_validate(json.loads(body))
-        except ValueError as exc:  # JSON or schema error
+            document = json.loads(text)
+        except ValueError as exc:
+            raise NodeTraceError(f"node trace of session {session_id} is not JSON: {exc}") from exc
+        return _parse(document, session_id)
+
+    async def node_traces(self, session_ids: Sequence[str]) -> dict[str, NodeTrace | str]:
+        """session id -> its trace, or why it is unavailable. One POST with a batch API (raises
+        ``NodeTraceError`` when the whole call fails), else one GET per session."""
+        batch = self._api.batch
+        if batch is None:
+            out: dict[str, NodeTrace | str] = {}
+            for session_id in session_ids:
+                try:
+                    out[session_id] = await self.node_trace(session_id)
+                except NodeTraceError as exc:
+                    out[session_id] = str(exc)
+            return out
+        body = json.dumps({**batch.body, batch.session_ids_field: list(session_ids)}).encode()
+        text = await self._call("POST", batch.url, body, preview=True)
+        try:
+            items = json.loads(text)[batch.results_field]
+        except (ValueError, KeyError, TypeError) as exc:
             raise NodeTraceError(
-                f"node trace of session {session_id} is not readable: {exc}"
+                f"batch response has no {batch.results_field!r} list: {exc}"
             ) from exc
-        if trace.status != "complete":
-            raise NodeTraceError(f"node trace of session {session_id} is {trace.status!r}")
-        return trace
+        if not isinstance(items, list):
+            raise NodeTraceError(f"batch response {batch.results_field!r} is not a list")
+        found = {
+            item["session_id"]: item
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("session_id"), str)
+        }
+        result: dict[str, NodeTrace | str] = {}
+        for session_id in session_ids:
+            if session_id not in found:
+                result[session_id] = f"session {session_id} is not in the batch response"
+                continue
+            try:
+                result[session_id] = _parse(found[session_id], session_id)
+            except NodeTraceError as exc:
+                result[session_id] = str(exc)
+        return result
 
     async def raw_log(self, session_id: str) -> str:
         if self._api.raw_url is None:
-            raise NodeTraceError("the node information has no trace_api.raw_url")
-        return await self._get(self._api.raw_url, session_id, preview=True)
+            raise NodeTraceError("the node API contract has no raw_url")
+        url = self._api.raw_url.replace("{session_id}", quote(session_id, safe=""))
+        return await self._call("GET", url, None, preview=True)
 
-    async def _get(self, template: str, session_id: str, *, preview: bool) -> str:
-        """GET with ``{session_id}`` filled; every call is a NODE API block in run.log (header
-        names only; a raw log is shown as its size and first characters: the condensed log the
-        RCA call used is in its LLM CALL block)."""
-        url = template.replace("{session_id}", quote(session_id, safe=""))
+    async def _call(self, method: str, url: str, body: bytes | None, *, preview: bool) -> str:
+        """One call, retried when transient; every attempt is a NODE API block in run.log (header
+        names only; a long response is shown as its size and first characters: the traces each
+        question was judged on are in its NODE EVALUATION TRACE / LLM CALL blocks)."""
+        headers = {"accept": "application/json", **self._api.headers}
+        if body is not None:
+            headers["content-type"] = "application/json"
         request = HttpRequest(
-            method="GET",
+            method=method,
             url=url,
-            headers={"accept": "application/json", **self._api.headers},
-            body=None,
+            headers=headers,
+            body=body,
             timeout=self._api.timeout_seconds,
             ssl_verify=self._api.ssl_verify,
         )
         names = sorted(self._api.headers)
-        try:
-            result = await self._transport(request)
-        except (ProductAdapterError, TimeoutError) as exc:
-            record_node_api(url=url, header_names=names, status=None, body=None, error=str(exc))
-            raise NodeTraceError(f"GET {host(url)} failed: {exc}") from exc
+        sent = body.decode("utf-8") if body is not None else None
+        attempt = 0
+        while True:
+            attempt += 1
+            last = attempt > self._retries
+            try:
+                result = await self._transport(request)
+            except (ProductAdapterError, TimeoutError) as exc:
+                record_node_api(
+                    method=method,
+                    url=url,
+                    header_names=names,
+                    request=sent,
+                    status=None,
+                    body=None,
+                    error=f"{exc} (attempt {attempt})",
+                )
+                if last:
+                    raise NodeTraceError(
+                        f"{method} {host(url)} failed after {attempt} attempt(s): {exc}"
+                    ) from exc
+                await asyncio.sleep(self._wait_seconds * attempt)
+                continue
+            if result.status in _RETRY_STATUS and not last:
+                record_node_api(
+                    method=method,
+                    url=url,
+                    header_names=names,
+                    request=sent,
+                    status=result.status,
+                    body=None,
+                    error=f"HTTP {result.status} (attempt {attempt}); retrying",
+                )
+                await asyncio.sleep(self._wait_seconds * attempt)
+                continue
+            break
         text = result.body.decode("utf-8", errors="replace")
         shown = (
             f"{len(text):,} characters; first {RAW_PREVIEW_CHARS:,}:\n{text[:RAW_PREVIEW_CHARS]}"
             if preview and len(text) > RAW_PREVIEW_CHARS
             else text
         )
-        record_node_api(url=url, header_names=names, status=result.status, body=shown, error=None)
+        record_node_api(
+            method=method,
+            url=url,
+            header_names=names,
+            request=sent,
+            status=result.status,
+            body=shown,
+            error=None,
+        )
         if result.status != 200:
             raise NodeTraceError(
-                f"GET {host(url)} returned HTTP {result.status}: {text[:MAX_ERROR_BODY_CHARS]}"
+                f"{method} {host(url)} returned HTTP {result.status}: {text[:MAX_ERROR_BODY_CHARS]}"
             )
         return text
+
+
+def _parse(document: object, session_id: str) -> NodeTrace:
+    try:
+        trace = NodeTrace.model_validate(document)
+    except ValueError as exc:  # schema error
+        raise NodeTraceError(f"node trace of session {session_id} is not readable: {exc}") from exc
+    if trace.status != "complete":
+        raise NodeTraceError(f"node trace of session {session_id} is {trace.status!r}")
+    return trace

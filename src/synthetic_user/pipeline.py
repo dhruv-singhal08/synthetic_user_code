@@ -684,7 +684,6 @@ class SyntheticUserPipeline:
             self._log,
             catalog=catalog,
             client=client,
-            reference=inputs.reference,
         )
         cases = [NodeCase(*case) for case in self._node_cases(run_id)]
         with self._named_trace(run_id, "node_evaluation"):

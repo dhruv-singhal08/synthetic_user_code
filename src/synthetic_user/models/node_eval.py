@@ -13,7 +13,6 @@ Three kinds of models:
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -28,47 +27,76 @@ NODE_ID_PATTERN = r"^[a-z][a-z0-9_]*$"
 # --- node information (user input) -------------------------------------------------------------
 
 
-class TraceApi(StrictModel):
-    """The product's session APIs; ``{session_id}`` is replaced by the question's session."""
+# Seconds one node API call may take (a batch of traces can be slow to build).
+DEFAULT_TRACE_TIMEOUT_SECONDS = 180
 
-    eval_url: NonEmptyStr  # node trace (evaluation contract v1.0)
+
+class BatchTraceApi(StrictModel):
+    """Node traces of several sessions in ONE POST (D273): ``{**body, session_ids_field: [...]}``
+    returns ``{results_field: [trace, ...]}``, each trace carrying its ``session_id``."""
+
+    url: NonEmptyStr
+    session_ids_field: NonEmptyStr = "session_ids"
+    body: dict[NonEmptyStr, JsonValue] = Field(default_factory=dict)  # sent with every batch
+    results_field: NonEmptyStr = "results"
+    max_sessions: int = Field(default=5, ge=1, le=100)  # sessions per call
+
+
+def _check_urls(eval_url: str | None, raw_url: str | None, *, paths: bool) -> None:
+    starts = ("http://", "https://", "/") if paths else ("http://", "https://")
+    for url in (eval_url, raw_url):
+        if url is None:
+            continue
+        if "{session_id}" not in url:
+            raise ValueError(f"{url!r} must contain {{session_id}}")
+        if not url.startswith(starts):
+            kind = "an http(s) URL or a path starting with /" if paths else "an http(s) URL"
+            raise ValueError(f"{url!r} must be {kind}")
+
+
+class TraceApi(StrictModel):
+    """The product's session APIs; ``{session_id}`` is replaced by the question's session. Node
+    traces come from ``batch`` when given (several sessions per call), else from ``eval_url``."""
+
+    eval_url: NonEmptyStr | None = None  # node trace of one session (evaluation contract v1.0)
+    batch: BatchTraceApi | None = None
     raw_url: NonEmptyStr | None = None  # the full raw log (used only by RCA)
     headers: dict[NonEmptyStr, str] = Field(default_factory=dict)
-    timeout_seconds: float = Field(default=60, gt=0, le=600)
+    timeout_seconds: float = Field(default=DEFAULT_TRACE_TIMEOUT_SECONDS, gt=0, le=600)
     ssl_verify: bool = True
 
     @model_validator(mode="after")
     def _has_session(self) -> TraceApi:
-        for url in (self.eval_url, self.raw_url):
-            if url is not None and "{session_id}" not in url:
-                raise ValueError(f"{url!r} must contain {{session_id}}")
-            if url is not None and not url.startswith(("http://", "https://")):
-                raise ValueError(f"{url!r} must be an http(s) URL")
+        if self.eval_url is None and self.batch is None:
+            raise ValueError("give eval_url (one session per call) or batch (several)")
+        _check_urls(self.eval_url, self.raw_url, paths=False)
+        if self.batch is not None and not self.batch.url.startswith(("http://", "https://")):
+            raise ValueError(f"{self.batch.url!r} must be an http(s) URL")
         return self
 
 
 class NodeApiContract(StrictModel):
     """The node trace API contract, uploaded on the Product connection page (D267) like the
-    product's adapter contract. ``eval_url`` / ``raw_url`` are full URLs or paths starting with
-    "/"; the connection page's URL field (scheme://host[:port][/prefix]) replaces the origin of a
-    full URL and is put in front of a path, as the product URL field wins over the contract."""
+    product's adapter contract. ``eval_url`` / ``raw_url`` / ``batch.url`` are full URLs or paths
+    starting with "/"; the connection page's URL field (scheme://host[:port][/prefix]) replaces
+    the origin of a full URL and is put in front of a path, as the product URL field wins over
+    the contract."""
 
     type: Literal["node_trace_api"] = "node_trace_api"
-    eval_url: NonEmptyStr
+    eval_url: NonEmptyStr | None = None
+    batch: BatchTraceApi | None = None
     raw_url: NonEmptyStr | None = None
     headers: dict[NonEmptyStr, str] = Field(default_factory=dict)
-    timeout_seconds: float = Field(default=60, gt=0, le=600)
+    timeout_seconds: float = Field(default=DEFAULT_TRACE_TIMEOUT_SECONDS, gt=0, le=600)
     ssl_verify: bool = True
 
     @model_validator(mode="after")
     def _urls(self) -> NodeApiContract:
-        for url in (self.eval_url, self.raw_url):
-            if url is None:
-                continue
-            if "{session_id}" not in url:
-                raise ValueError(f"{url!r} must contain {{session_id}}")
-            if not url.startswith(("http://", "https://", "/")):
-                raise ValueError(f"{url!r} must be an http(s) URL or a path starting with /")
+        if self.eval_url is None and self.batch is None:
+            raise ValueError("give eval_url (one session per call) or batch (several)")
+        _check_urls(self.eval_url, self.raw_url, paths=True)
+        if self.batch is not None and not self.batch.url.startswith(("http://", "https://", "/")):
+            raise ValueError(f"{self.batch.url!r} must be an http(s) URL or a path starting with /")
         return self
 
     def resolve(self, base_url: str | None) -> TraceApi:
@@ -76,8 +104,14 @@ class NodeApiContract(StrictModel):
         base = (base_url or "").strip() or None
         if base is not None and not base.startswith(("http://", "https://")):
             raise ValueError(f"node API URL {base!r} must start with http:// or https://")
+        batch = (
+            self.batch.model_copy(update={"url": _join(base, self.batch.url)})
+            if self.batch is not None
+            else None
+        )
         return TraceApi(
-            eval_url=_join(base, self.eval_url),
+            eval_url=_join(base, self.eval_url) if self.eval_url else None,
+            batch=batch,
             raw_url=_join(base, self.raw_url) if self.raw_url else None,
             headers=dict(self.headers),
             timeout_seconds=self.timeout_seconds,
@@ -117,42 +151,59 @@ class Expectation(StrictModel):
     when: KnownFact = KnownFact.ALWAYS
 
 
-class ColumnRefs(StrictModel):
-    """Where a node output lists table / column pairs (``items`` may use [*])."""
-
-    items: NonEmptyStr  # e.g. output.entities[*].mappings[*]
-    table: NonEmptyStr = "table"
-    column: NonEmptyStr = "column"
-
-
 class VerdictAgreement(StrictModel):
-    """A node that judges the final answer itself (e.g. an LLM-as-judge validator): its verdict
-    on the final artifact is compared with this tool's verdict."""
+    """A node that judges the final answer itself (e.g. an LLM-as-judge validator): the verdict of
+    its LAST run (the one that judged what the product returned) is compared with this tool's."""
 
     verdict_field: NonEmptyStr = "output.verdict"
-    pass_values: list[NonEmptyStr] = Field(default_factory=lambda: ["PASS"], min_length=1)
-    artifact_field: NonEmptyStr = "input.sql_query"  # the artifact the node judged
+    pass_values: list[str | bool | int] = Field(
+        default_factory=lambda: list[str | bool | int](["PASS"]), min_length=1
+    )
+    # Answer metrics the node can see (e.g. logic, schema, rules): a PASS of an answer that FAILED
+    # only on other metrics (e.g. a display hint) is not a false pass. Empty = every metric.
+    in_scope_metrics: list[NonEmptyStr] = Field(default_factory=list)
+
+
+# Node information keys that compared names / text in code; the Node Judge now checks these from
+# the rubric with the node's data, the retrieved schema and the cheat sheet in front of it (D272).
+REMOVED_NODE_KEYS = {
+    "catalog_tables": "table names",
+    "catalog_columns": "column references",
+    "schema_columns": "column references",
+    "covers_cheat_sheet_tables": "cheat-sheet table coverage",
+    "final_artifact_field": "the final artifact",
+}
 
 
 class NodeSpec(StrictModel):
-    # The node name in the trace. Also matched: an alias, and the last part of a subgraph-qualified
-    # name ("sql_postprocessing:sql_query_validator_llm_as_judge", "a/b", "a.b"), case-insensitive.
+    # The node name in the trace, or one of ``aliases``: compared exactly (the report lists every
+    # trace name that matched no node, to copy into aliases).
     id: NonEmptyStr = Field(pattern=NODE_ID_PATTERN)
     aliases: list[NonEmptyStr] = Field(default_factory=list)
     name: NonEmptyStr
     purpose: NonEmptyStr
-    # Code checks (cheap, objective). Paths address the node run: input.x / output.y[*].z.
+    # Code checks: exact values only. Paths address the node run: input.x / output.y[*].z.
     allowed_values: dict[NonEmptyStr, list[str | bool | int]] = Field(default_factory=dict)
     expectations: list[Expectation] = Field(default_factory=list)
-    catalog_tables: list[NonEmptyStr] = Field(default_factory=list)  # paths of table names
-    catalog_columns: list[ColumnRefs] = Field(default_factory=list)
-    covers_cheat_sheet_tables: NonEmptyStr | None = None  # path of the selected tables
-    # The run whose output is the final artifact is scored by these answer metrics (code).
+    # The node's LAST run is the one whose output the product returned: it is also scored by
+    # these answer metrics (a failed metric caps its score).
     final_answer_metrics: list[NonEmptyStr] = Field(default_factory=list)
-    final_artifact_field: NonEmptyStr = "output.sql_query"
     verdict_agreement: VerdictAgreement | None = None
     # What the Node Judge checks, written from the node's own prompt; None = code checks only.
     rubric: NonEmptyStr | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _removed_keys(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            found = [k for k in REMOVED_NODE_KEYS if k in value]
+            if found:
+                raise ValueError(
+                    f"{', '.join(found)} no longer exist: the Node Judge checks "
+                    f"{', '.join(sorted({REMOVED_NODE_KEYS[k] for k in found}))} from the rubric "
+                    "(write it there); see the example node instructions"
+                )
+        return value
 
 
 class NodeCatalog(StrictModel):
@@ -170,16 +221,8 @@ class NodeCatalog(StrictModel):
         return self
 
     def node(self, trace_name: str) -> NodeSpec | None:
-        """The evaluated node a trace node name refers to (see ``NodeSpec.id``)."""
-        wanted = {trace_name.casefold(), re.split(r"[:/.]", trace_name)[-1].casefold()}
-        return next(
-            (
-                n
-                for n in self.nodes
-                if {n.id.casefold(), *(a.casefold() for a in n.aliases)} & wanted
-            ),
-            None,
-        )
+        """The evaluated node whose id or alias IS the trace node name (exact)."""
+        return next((n for n in self.nodes if trace_name in (n.id, *n.aliases)), None)
 
 
 # --- node trace (product API, evaluation contract v1.0) ---------------------------------------
@@ -290,8 +333,19 @@ class QuestionNodeEvaluation(StrictModel):
     not_run: list[NonEmptyStr] = Field(default_factory=list)
     # Trace node names that matched no evaluated node (context only; shows naming mismatches).
     other_nodes: list[NonEmptyStr] = Field(default_factory=list)
-    first_failing_node: NonEmptyStr | None = None
+    first_failing_node: NonEmptyStr | None = None  # earliest own failure (any score below 1)
     judge_note: str | None = None  # why the Node Judge could not decide (if it failed)
+    # Attribution (D271), from the answer outcome after the nodes were judged blind:
+    # answer_failed: FAIL / error / timeout / supported request not answered; None = unknown.
+    answer_failed: bool | None = None
+    # The earliest own (not inherited) score-0 run of a failed answer.
+    root_cause_node: NonEmptyStr | None = None
+    # Why no root cause was named (e.g. "unattributed - candidates: <nodes not evaluated>").
+    attribution_note: str | None = None
+    # Every other own failure ("node#run (score)"): non-blocking or not tied to a failed answer.
+    minor_defects: list[NonEmptyStr] = Field(default_factory=list)
+    # Conflicts for a human (e.g. the answer passed but a node scored 0).
+    review_flags: list[NonEmptyStr] = Field(default_factory=list)
 
 
 class NodeKpi(StrictModel):
@@ -304,6 +358,7 @@ class NodeKpi(StrictModel):
     inconclusive: int = Field(ge=0)
     questions_not_run: int = Field(ge=0)
     first_failure: int = Field(ge=0)  # questions whose first failing node is this one
+    root_causes: int = Field(default=0, ge=0)  # failed answers whose root cause is this node
     pass_rate: float | None
     mean_score: float | None
 
@@ -318,6 +373,9 @@ class NodeEvaluationReport(StrictModel):
     # Trace node names that matched no evaluated node -> number of questions (a naming mismatch
     # shows here instead of the node silently counting as "did not run").
     unmatched_nodes: dict[NonEmptyStr, int] = Field(default_factory=dict)
+    # sha256 (first 12 hex) of the node information used, to tell which version a run judged by.
+    node_information_hash: str | None = None
+    traces_unavailable: int = Field(default=0, ge=0)
 
 
 # --- root-cause analysis -------------------------------------------------------------------------

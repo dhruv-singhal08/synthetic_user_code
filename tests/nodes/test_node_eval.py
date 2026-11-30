@@ -12,20 +12,29 @@ from typing import Any
 import pytest
 
 from synthetic_user.adapters.http_common import HttpRequest, HttpResult
-from synthetic_user.adapters.node_trace import NodeTraceClient
+from synthetic_user.adapters.node_trace import NodeTraceClient, NodeTraceError
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import LLMProviderError
 from synthetic_user.llm.fake import FakeLLMClient
 from synthetic_user.models.evaluation import EvaluationResult
 from synthetic_user.models.execution import ExecutionRecord
-from synthetic_user.models.node_eval import NodeApiContract, NodeCatalog, NodeTrace, TraceStatus
+from synthetic_user.models.node_eval import (
+    NodeApiContract,
+    NodeCatalog,
+    NodeRunResult,
+    NodeRunStatus,
+    NodeTrace,
+    TraceStatus,
+)
 from synthetic_user.models.question import QuestionCase
 from synthetic_user.models.reference import Reference, ReferencePack
 from synthetic_user.models.scenario import Scenario
+from synthetic_user.nodes.node_eval.attribution import attribute
 from synthetic_user.nodes.node_eval.catalog import parse_node_api_contract, parse_node_catalog
 from synthetic_user.nodes.node_eval.checks import values_at
 from synthetic_user.nodes.node_eval.columns import node_columns, node_rows
 from synthetic_user.nodes.node_eval.evaluator import NodeCase, NodeEvaluator
+from synthetic_user.nodes.node_eval.judge_prompt import fit_tables
 from synthetic_user.nodes.rca.analyst import RcaCase, RootCauseAnalyst, needs_rca
 from synthetic_user.nodes.rca.condense import condense
 from synthetic_user.web.server import STATIC_DIR
@@ -58,14 +67,12 @@ CATALOG = {
             "id": "context_retrieval",
             "name": "Tables",
             "purpose": "selects tables",
-            "catalog_tables": ["output.actual_tables"],
-            "covers_cheat_sheet_tables": "output.actual_tables",
+            "rubric": "- every cheat-sheet table is selected",
         },
         {
             "id": "entity_mapper",
             "name": "Mapper",
             "purpose": "maps entities",
-            "catalog_columns": [{"items": "output.entities[*].mappings[*]"}],
             "rubric": "- entities are complete",
         },
         {
@@ -150,20 +157,32 @@ def _transport(traces: dict[str, Any]) -> Any:
 
 
 def _judge_reply(user: str) -> dict[str, Any]:
-    assert "## NODE RUNS TO JUDGE" in user and "### entity_mapper#1" in user
+    # runs in order: R1 intent, R2 toxicity, R3 tables, R4 mapper, R5 SQL, R6 validator
+    assert "## NODE RUNS TO JUDGE" in user and "### R4 · entity_mapper#1" in user
     assert "categorical_retrieval#1" in user  # other nodes are context only
     return {
         "node_runs": [
             {
-                "node": "intent_classification",
-                "run": 1,
+                "run_id": "R1",
                 "score": 1,
                 "reason": "right",
                 "checks": [{"check": "intent", "outcome": "passed"}],
             },
             {
-                "node": "entity_mapper",
-                "run": 1,
+                "run_id": "R3",
+                "score": 0,
+                "reason": "a cheat-sheet table is missing",
+                "checks": [
+                    {
+                        "check": "covers cheat sheet",
+                        "outcome": "failed",
+                        "why": "card_transactions is not selected",
+                        "evidence": '"actual_tables": ["employees"]',
+                    }
+                ],
+            },
+            {
+                "run_id": "R4",
                 "score": 0,
                 "inherited": True,
                 "reason": "only tables it was given",
@@ -234,7 +253,6 @@ def _evaluator(llm: FakeLLMClient, settings: AppConfig, reference: Reference, tr
         logging.getLogger("test"),
         catalog=catalog,
         client=NodeTraceClient(catalog.trace_api, _transport(traces)),
-        reference=reference,
         now=lambda: NOW,
     )
 
@@ -289,30 +307,35 @@ async def test_node_scores_attribution_and_kpis(
     assert "categorical_retrieval" not in runs  # not an evaluated node
     assert runs["intent_classification"].score == 1
     assert runs["toxicity_detection"].score == 1  # code checks only, all passed
-    # cheat-sheet table card_transactions was not selected: a failed code check scores 0
+    # the Node Judge (not code) found the missing cheat-sheet table; its own reason is kept
     tables = runs["context_retrieval"]
-    assert tables.score == 0 and "card_transactions" in tables.reason
-    # unknown column -> 0; the Node Judge says it only followed its input (inherited)
+    assert tables.score == 0
+    assert [c.detail for c in tables.checks] == ["card_transactions is not selected"]
+    # the Node Judge says the mapper only followed its input (inherited)
     mapper = runs["entity_mapper"]
     assert mapper.score == 0 and mapper.inherited
-    assert any("amount_usd" in c.detail for c in mapper.checks)
+    assert any(c.evidence == "amount_usd" for c in mapper.checks)
     # the final SQL run is scored by the answer evaluation's metric
     assert runs["sql_generation"].score == 0
     # validator PASSed what the answer evaluation FAILed (trailing ; ignored): false pass
     assert runs["sql_validator"].score == 0
     assert report.verdict_agreement == {"sql_validator": {"false_pass": 1}}
-    # first failing node = earliest own failure (entity_mapper is inherited)
+    # attribution after blind judging (D271): the answer failed; root cause = earliest own
+    # score-0 run (entity_mapper is inherited); every other own failure is a minor defect
     assert question.first_failing_node == "context_retrieval"
+    assert question.answer_failed is True and question.root_cause_node == "context_retrieval"
+    assert question.review_flags == []
     kpi = {k.node: k for k in report.nodes}
-    assert (kpi["context_retrieval"].first_failure, kpi["context_retrieval"].pass_rate) == (1, 0)
+    assert (kpi["context_retrieval"].root_causes, kpi["context_retrieval"].pass_rate) == (1, 0)
     assert (kpi["entity_mapper"].inherited, kpi["entity_mapper"].failed_own) == (1, 0)
     assert kpi["entity_validation"].questions_not_run == 1
     assert len(llm.calls) == 1  # one Node Judge call per question
     # per-question node columns (table "Node details" + results.csv with node details)
     keys = [key for key, _ in node_columns(report)]
-    assert keys[:2] == ["node_trace", "first_failing_node"] and "node_sql_validator_score" in keys
+    assert keys[:2] == ["node_trace", "root_cause_node"] and "node_sql_validator_score" in keys
     row = node_rows(report)["Q_001"]
-    assert row["first_failing_node"] == "context_retrieval"
+    assert row["root_cause_node"] == "context_retrieval"
+    assert row["node_minor_defects"] == "sql_generation#1 (0); sql_validator#1 (0)"
     assert (
         row["node_intent_classification_score"],
         "node_intent_classification_reason" in row,
@@ -325,7 +348,7 @@ async def test_node_scores_attribution_and_kpis(
     assert row["node_entity_validation_score"] == "not run"
 
 
-async def test_judge_retries_on_invented_evidence_and_missing_runs(
+async def test_judge_retries_on_unknown_and_missing_runs(
     app_config: AppConfig,
     sample_reference: Reference,
     sample_scenarios: list[Scenario],
@@ -334,11 +357,10 @@ async def test_judge_retries_on_invented_evidence_and_missing_runs(
     bad = {
         "node_runs": [
             {
-                "node": "entity_mapper",
-                "run": 1,
+                "run_id": "entity_mapper#1",  # not a listed run id
                 "score": 0.5,
                 "reason": "r",
-                "checks": [{"check": "c", "outcome": "failed", "evidence": "not in the log"}],
+                "checks": [{"check": "c", "outcome": "failed", "evidence": "anything"}],
             }
         ]
     }
@@ -347,8 +369,8 @@ async def test_judge_retries_on_invented_evidence_and_missing_runs(
     await evaluator.evaluate([_case(sample_scenarios[0], sample_packs[0], "S1")])
 
     retry = llm.calls[1].user
-    assert "is not an exact quote" in retry
-    assert "node run intent_classification#1 is not judged" in retry
+    assert "entity_mapper#1 is not a listed run_id (listed: R1, R3, R4)" in retry
+    assert "node run R1 is not judged" in retry
 
 
 async def test_missing_trace_and_failed_judge_are_recorded_not_raised(
@@ -370,7 +392,7 @@ async def test_missing_trace_and_failed_judge_are_recorded_not_raised(
     assert "Node Judge failed" in (traced.judge_note or "")
     runs = {r.node: r for r in traced.runs}
     assert runs["intent_classification"].status == "inconclusive"
-    assert runs["context_retrieval"].score == 0  # code checks still decide
+    assert runs["sql_generation"].score == 0  # code checks still decide (answer metric cap)
     assert missing.trace_status is TraceStatus.UNAVAILABLE and "HTTP 404" in (
         missing.trace_note or ""
     )
@@ -451,7 +473,7 @@ def _rca_reply(evidence: str) -> dict[str, Any]:
     }
 
 
-async def test_rca_selects_failures_checks_quotes_and_records_errors(
+async def test_rca_selects_failures_checks_names_and_records_errors(
     app_config: AppConfig, sample_scenarios: list[Scenario], sample_packs: list[ReferencePack]
 ) -> None:
     scenario, pack = sample_scenarios[0], sample_packs[0]
@@ -463,7 +485,9 @@ async def test_rca_selects_failures_checks_quotes_and_records_errors(
     ]
     assert [needs_rca(c) for c in cases] == [True, True, False]
 
-    llm = FakeLLMClient([_rca_reply("invented"), _rca_reply('"status": "FAIL"')])
+    misnamed = _rca_reply("any quote")
+    misnamed["causal_chain"][1]["node"] = "SQL generation"  # not a node name as listed
+    llm = FakeLLMClient([misnamed, _rca_reply('"status": "FAIL"')])
     analyst = RootCauseAnalyst(
         llm,
         app_config,
@@ -476,61 +500,223 @@ async def test_rca_selects_failures_checks_quotes_and_records_errors(
     ok, missing = report.results
     assert ok.status == "analysed" and ok.root_cause_node == "entity_validation"
     assert [s.node for s in ok.causal_chain] == ["entity_validation", "sql_generation"]
-    assert "not an exact quote" in llm.calls[1].user  # invented evidence was retried
+    assert "SQL generation is not a node of this product" in llm.calls[1].user  # retried
     prompt = llm.calls[0].user
     assert "categorical_retrieval" in prompt  # node names from the session's trace
     assert prompt.count("CREATE TABLE employees") == 1  # the log is de-duplicated
     assert missing.status == "failed" and "HTTP 500" in (missing.note or "")
 
 
-async def test_subgraph_names_fallback_artifact_caps_and_node_by_node_judging(
+async def test_exact_names_aliases_caps_and_node_by_node_judging(
     app_config: AppConfig,
     sample_reference: Reference,
     sample_scenarios: list[Scenario],
     sample_packs: list[ReferencePack],
 ) -> None:
     trace = _trace()
-    validator = trace["node_runs"][-1]
-    validator["node"] = "sql_postprocessing:sql_validator"  # subgraph-qualified name
-    validator["input"] = {}  # the SQL it judged is not repeated in its input
+    trace["node_runs"][-1]["node"] = "sql_postprocessing:sql_validator"  # listed as an alias
+    trace["node_runs"][0]["node"] = "Intent_Classification"  # not exact: not evaluated
     case = _case(sample_scenarios[0], sample_packs[0], "S1")
     assert case.evaluation is not None
     case.evaluation.metrics["semantic_correctness"].score = 0.5  # partly right final SQL
-    invalid = {"node_runs": [{"node": "nope", "run": 1, "score": 1, "reason": "r"}]}
+    invalid = {"node_runs": [{"run_id": "nope", "score": 1, "reason": "r"}]}
     attempts = app_config.llm.max_validation_retries + 1
 
     def one_node(system: str, user: str) -> dict[str, Any]:
-        node = "entity_mapper" if "### entity_mapper#1" in user else "intent_classification"
-        failed = node == "entity_mapper"
+        failed = "### R3 · entity_mapper#1" in user
+        run_id = "R3" if failed else "R2"
         return {
             "node_runs": [
                 {
-                    "node": "Mapper" if failed else node,  # the display name is accepted too
-                    "run": 1,
+                    "run_id": run_id,
                     "score": 0 if failed else 1,
                     "reason": "r",
-                    "checks": [
-                        # evidence may quote the cheat sheet, not only the node's own output
-                        {"check": "c", "outcome": "failed", "evidence": "card_transactions"}
-                    ]
+                    "checks": [{"check": "c", "outcome": "failed", "evidence": "q"}]
                     if failed
                     else [],
                 }
             ]
         }
 
+    data = json.loads(json.dumps(CATALOG))
+    validator = next(n for n in data["nodes"] if n["id"] == "sql_validator")
+    validator["aliases"] = ["sql_postprocessing:sql_validator"]
+    catalog = NodeCatalog.model_validate(data)
     llm = FakeLLMClient([invalid] * attempts + [one_node, one_node])
-    evaluator = _evaluator(llm, app_config, sample_reference, {"S1": trace})
+    evaluator = NodeEvaluator(
+        llm,
+        app_config,
+        logging.getLogger("test"),
+        catalog=catalog,
+        client=NodeTraceClient(catalog.trace_api, _transport({"S1": trace})),  # type: ignore[arg-type]
+        now=lambda: NOW,
+    )
     report = await evaluator.evaluate([case])
 
     (question,) = report.questions
     runs = {r.node: r for r in question.runs}
-    assert "sql_validator" in runs and "sql_validator" not in question.not_run
-    # the validator PASSed the SQL generated just before it; the answer evaluation FAILed it
+    assert "sql_validator" in runs and "intent_classification" not in runs
+    assert report.unmatched_nodes == {"Intent_Classification": 1, "categorical_retrieval": 1}
+    # the validator's last verdict PASS vs the answer evaluation's FAIL
     assert report.verdict_agreement == {"sql_validator": {"false_pass": 1}}
-    # a partly right final SQL caps the generation node at 0.5 instead of 0
+    # a partly right final SQL caps the generation node's last run at 0.5 instead of 0
     assert runs["sql_generation"].score == 0.5
     # the combined call stayed invalid: each node was judged on its own, nothing left undecided
     assert len(llm.calls) == attempts + 2 and question.judge_note is None
-    assert runs["intent_classification"].score == 1 and runs["entity_mapper"].score == 0
-    assert report.unmatched_nodes == {"categorical_retrieval": 1}
+    assert runs["context_retrieval"].score == 1 and runs["entity_mapper"].score == 0
+
+
+# --- review fixes (D271) -------------------------------------------------------------------
+
+
+async def test_trace_api_retries_transient_failures_only() -> None:
+    calls: list[str] = []
+
+    async def flaky(request: HttpRequest) -> HttpResult:
+        calls.append(request.url)
+        if "S404" in request.url:
+            return HttpResult(404, b"no")
+        if len(calls) < 3:
+            return HttpResult(503, b"busy")
+        return HttpResult(200, json.dumps(_trace()).encode())
+
+    catalog = NodeCatalog.model_validate(CATALOG)
+    assert catalog.trace_api is not None
+    client = NodeTraceClient(catalog.trace_api, flaky, retries=2, wait_seconds=0)
+    assert (await client.node_trace("S1")).session_id == "S1" and len(calls) == 3
+    calls.clear()
+    with pytest.raises(NodeTraceError, match="HTTP 404"):
+        await client.node_trace("S404")
+    assert len(calls) == 1  # a 4xx is not retried
+
+
+def test_attribution_rules() -> None:
+    def run(node: str, seq: int, score: float, inherited: bool = False) -> NodeRunResult:
+        return NodeRunResult(
+            node=node,
+            run=1,
+            seq=seq,
+            turn=1,
+            status=NodeRunStatus.SCORED,
+            score=score,
+            inherited=inherited,
+            reason="r",
+        )
+
+    runs = [run("a", 1, 0.5), run("b", 2, 0, inherited=True), run("c", 3, 0), run("d", 4, 0)]
+    failed = attribute(runs, True, ["router"])
+    assert failed.root_cause_node == "c" and failed.minor_defects == ["a#1 (0.5)", "d#1 (0)"]
+    passed = attribute(runs, False, ["router"])
+    assert passed.root_cause_node is None and len(passed.review_flags) == 2
+    none = attribute([run("a", 1, 0.5)], True, ["router", "supervisor"])
+    assert none.root_cause_node is None and none.note is not None
+    assert "candidates (nodes not evaluated): router, supervisor" in none.note
+
+
+def test_fit_tables_never_cuts_rules() -> None:
+    rules = [f"rule {i}: " + "x" * 200 for i in range(30)]
+    tables = [
+        {"name": "t", "rules": rules, "why": "w" * 500, "columns": [f"c{i}" for i in range(200)]}
+    ]
+    text = fit_tables(tables, 2_000)
+    assert all(rule in text for rule in rules) and "200 column(s), names left out" in text
+
+
+async def test_judge_is_blind_and_scope_aware_agreement(
+    app_config: AppConfig,
+    sample_reference: Reference,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    data = json.loads(json.dumps(CATALOG))
+    validator = next(n for n in data["nodes"] if n["id"] == "sql_validator")
+    validator["verdict_agreement"]["in_scope_metrics"] = ["rules_adherence"]
+    catalog = NodeCatalog.model_validate(data)
+    llm = FakeLLMClient([lambda system, user: _judge_reply(user)])
+    evaluator = NodeEvaluator(
+        llm,
+        app_config,
+        logging.getLogger("test"),
+        catalog=catalog,
+        client=NodeTraceClient(catalog.trace_api, _transport({"S1": _trace()})),  # type: ignore[arg-type]
+        now=lambda: NOW,
+    )
+    case = _case(sample_scenarios[0], sample_packs[0], "S1")
+    report = await evaluator.evaluate([case])
+
+    prompt = llm.calls[0].user
+    assert "Answer evaluation" not in prompt and "verdict" not in prompt.split("## RULES")[0]
+    assert case.scenario.success_criteria[0] in prompt  # still shown, as reference
+    # the answer failed only on semantic_correctness, outside the validator's scope
+    assert report.verdict_agreement == {"sql_validator": {"out_of_scope_fail": 1}}
+    assert report.node_information_hash and report.traces_unavailable == 0
+
+
+def test_removed_matching_keys_are_refused_with_the_reason() -> None:
+    data = json.loads(json.dumps(CATALOG))
+    data["nodes"][2]["catalog_tables"] = ["output.actual_tables"]
+    with pytest.raises(ValueError, match="Node Judge checks table names from the rubric"):
+        NodeCatalog.model_validate(data)
+
+
+async def test_traces_are_fetched_in_batches_and_matched_by_session_id(
+    app_config: AppConfig,
+    sample_reference: Reference,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def batch(request: HttpRequest) -> HttpResult:
+        assert request.method == "POST" and request.body is not None
+        body = json.loads(request.body)
+        bodies.append(body)
+        results = []
+        for session in body["session_ids"]:
+            if session == "S1":
+                results.append(_trace())
+            elif session == "PENDING":
+                results.append({**_trace(), "session_id": "PENDING", "status": "running"})
+        return HttpResult(200, json.dumps({"requested": 2, "results": results}).encode())
+
+    catalog = NodeCatalog.model_validate(
+        {
+            **CATALOG,
+            "trace_api": {
+                "batch": {
+                    "url": "http://t/sessions/eval/batch",
+                    "body": {"include_schemas": True},
+                    "max_sessions": 2,
+                },
+            },
+        }
+    )
+    assert catalog.trace_api is not None
+    evaluator = NodeEvaluator(
+        FakeLLMClient([lambda system, user: _judge_reply(user)]),
+        app_config,
+        logging.getLogger("test"),
+        catalog=catalog,
+        client=NodeTraceClient(catalog.trace_api, batch),
+        now=lambda: NOW,
+    )
+    scenario, pack = sample_scenarios[0], sample_packs[0]
+    cases = [_case(scenario, pack, s) for s in ("S1", "PENDING", "GONE")]
+    report = await evaluator.evaluate(cases)
+
+    # 3 sessions, at most 2 per call: 2 POSTs carrying the contract's body
+    assert [b["session_ids"] for b in bodies] == [["S1", "PENDING"], ["GONE"]]
+    assert all(b["include_schemas"] is True for b in bodies)
+    ok, pending, gone = report.questions
+    assert ok.trace_status is TraceStatus.OK and ok.runs
+    assert "'running'" in (pending.trace_note or "")
+    assert gone.trace_note == "session GONE is not in the batch response"
+    assert report.traces_unavailable == 2
+
+
+def test_node_api_contract_needs_a_trace_source_and_joins_the_batch_url() -> None:
+    with pytest.raises(ValueError, match="eval_url .* or batch"):
+        NodeApiContract(raw_url="/r/{session_id}")
+    api = NodeApiContract(batch={"url": "/sessions/eval/batch"}).resolve("http://h:8010")
+    assert api.batch is not None and api.batch.url == "http://h:8010/sessions/eval/batch"
+    assert api.eval_url is None and api.timeout_seconds == 180

@@ -103,7 +103,9 @@ class NodeConnection(StrictModel):
 
     base_url: str | None = None
     contract_file: NonEmptyStr
-    eval_url: NonEmptyStr  # effective URLs, shown on the page
+    eval_url: str | None = None  # effective URLs, shown on the page
+    batch_url: str | None = None  # node traces of several sessions per call (D273)
+    batch_size: int | None = None
     raw_url: str | None = None
 
 
@@ -983,7 +985,7 @@ class Workspace:
                 "inherited",
                 "undecided",
                 "questions_not_run",
-                "first_failure",
+                "root_causes",
             ]
             sheets.append(
                 Sheet(
@@ -1000,7 +1002,7 @@ class Workspace:
                             str(n.inherited),
                             str(n.inconclusive),
                             str(n.questions_not_run),
-                            str(n.first_failure),
+                            str(n.root_causes),
                         ]
                         for n in report.nodes
                     ],
@@ -1043,6 +1045,8 @@ class Workspace:
             base_url=base_url.strip() or None,
             contract_file=upload.filename,
             eval_url=api.eval_url,
+            batch_url=api.batch.url if api.batch is not None else None,
+            batch_size=api.batch.max_sessions if api.batch is not None else None,
             raw_url=api.raw_url,
         )
         updated = state.model_copy(update={"node_connection": connection})

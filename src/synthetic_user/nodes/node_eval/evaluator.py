@@ -2,21 +2,28 @@
 
 Per question (after the answer evaluation, never changing it):
 
-1. fetch the session's node trace from the product's API (``NodeTraceClient``);
+1. fetch the sessions' node traces from the product's API (``NodeTraceClient``), in batches
+   of the contract's ``batch.max_sessions`` (D273), at most ``max_concurrency`` calls at once;
 2. code checks of every node run of an evaluated node (``checks.py``): allowed values, known
    facts, catalog existence, cheat-sheet coverage, the answer evaluation's metrics for the run
    that produced the final artifact, verdict agreement of an LLM-as-judge node;
-3. ONE Node Judge call for the node runs that have a rubric (bounded retry; evidence must be an
-   exact quote; a node wrong only because of its input is marked inherited);
-4. per run: a failed code check scores 0, else the Node Judge's score; no rubric and no failed
-   code check scores 1. The first failing node is the earliest run that failed on its own.
+3. ONE Node Judge call for the node runs that have a rubric, blind to the answer evaluation: it
+   compares names, rules and values itself (no text matching in code, D272) and quotes its
+   evidence; it answers per run id (R1, R2, ...: exact lookup); bounded retry only for a
+   malformed reply; a node wrong only because of its input is inherited;
+4. per run: a failed code check scores 0 (or caps the score), else the Node Judge's score; no
+   rubric and no failed code check scores 1;
+5. attribution against the answer outcome, in code (``attribution.py``, D271): root cause node,
+   minor defects, review flags.
 
-A missing trace or a failed Node Judge call is recorded per question, never raised.
+A missing trace or a failed Node Judge call is recorded per question, never raised; a question
+without a trace is excluded from every node figure.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -30,12 +37,11 @@ from synthetic_user.adapters.node_trace import NodeTraceClient, NodeTraceError
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import LLMOutputValidationError, LLMProviderError
 from synthetic_user.core.trace import record_node_trace, trace_subject
-from synthetic_user.guidance.structurer import compact
 from synthetic_user.llm.base import LLMClient
 from synthetic_user.llm.structured import generate_structured
 from synthetic_user.models.base import NonEmptyStr, StrictModel
 from synthetic_user.models.evaluation import EvaluationResult
-from synthetic_user.models.execution import AnsweredResponse, ExecutionRecord
+from synthetic_user.models.execution import ExecutionRecord
 from synthetic_user.models.node_eval import (
     CheckOutcome,
     CheckSource,
@@ -51,8 +57,9 @@ from synthetic_user.models.node_eval import (
     TraceStatus,
 )
 from synthetic_user.models.question import QuestionCase
-from synthetic_user.models.reference import Reference, ReferencePack
+from synthetic_user.models.reference import ReferencePack
 from synthetic_user.models.scenario import CapabilityClassification, Scenario
+from synthetic_user.nodes.node_eval.attribution import answer_failed, attribute, own_failure
 from synthetic_user.nodes.node_eval.checks import CheckContext, code_checks, failed
 from synthetic_user.nodes.node_eval.judge_prompt import (
     PROMPTS,
@@ -60,8 +67,8 @@ from synthetic_user.nodes.node_eval.judge_prompt import (
     JudgedRun,
     bounded_json,
     build_node_judge_prompt,
+    fit_tables,
 )
-from synthetic_user.references.catalog_index import CatalogIndex
 
 Logger = logging.Logger | logging.LoggerAdapter[logging.Logger]
 _SCORES = (0.0, 0.5, 1.0)
@@ -79,12 +86,12 @@ class NodeCase:
 class CheckDraft(StrictModel):
     check: NonEmptyStr
     outcome: Literal["passed", "failed"]
+    why: str | None = None
     evidence: str | None = None
 
 
 class RunDraft(StrictModel):
-    node: NonEmptyStr
-    run: int
+    run_id: NonEmptyStr
     score: float
     inherited: bool = False
     reason: NonEmptyStr
@@ -95,65 +102,34 @@ class NodeJudgeDraft(StrictModel):
     node_runs: list[RunDraft] = Field(min_length=1)
 
 
-def final_artifact(execution: ExecutionRecord, trace: NodeTrace | None) -> str | None:
-    """The final SQL / artifact the product returned (our record first, then the trace)."""
-    response = execution.response
-    if isinstance(response, AnsweredResponse):
-        for artifact in response.artifacts:
-            content = artifact.content
-            if artifact.kind.casefold() == "sql" and isinstance(content, str) and content.strip():
-                return content
-    final = trace.final.response if trace is not None else None
-    if trace is not None and trace.final.response_type == "sql" and isinstance(final, str):
-        return final if final.strip() else None
-    return None
-
-
-def _norm(name: str) -> str:
-    return name.strip().casefold()
-
-
-def run_lookup(runs: Sequence[JudgedRun]) -> dict[tuple[str, int], JudgedRun]:
-    """(node name as the judge may write it, run) -> run: the trace name, the node id or the node
-    display name, case-insensitive (a judge often writes the id of a subgraph-qualified node)."""
-    out: dict[tuple[str, int], JudgedRun] = {}
-    for item in runs:
-        for name in (item.run.node, item.spec.id, item.spec.name, *item.spec.aliases):
-            out.setdefault((_norm(name), item.run.run), item)
-    return out
-
-
-def judge_problems(draft: NodeJudgeDraft, runs: Sequence[JudgedRun], source: str) -> list[str]:
-    """``source``: compact text of everything the judge was shown (evidence may quote any of it:
-    a node's input / output, another node, the question, criteria, cheat sheet or schema)."""
-    lookup = run_lookup(runs)
+def judge_problems(draft: NodeJudgeDraft, runs: Sequence[JudgedRun]) -> list[str]:
+    """Shape of the reply only: every listed run_id judged once, valid scores, failed checks with
+    a quote. Whether a quote or a name is right is the judge's call, not compared in code."""
+    by_id = {item.run_id: item for item in runs}
+    listed = ", ".join(by_id)
     seen: set[str] = set()
     problems: list[str] = []
     for judged in draft.node_runs:
-        item = lookup.get((_norm(judged.node), judged.run))
-        key = f"{judged.node}#{judged.run}"
-        if item is None:
-            problems.append(PROMPTS.text("unknown_run", run_key=key))
+        run_id = judged.run_id
+        if run_id not in by_id:
+            problems.append(PROMPTS.text("unknown_run", run_id=run_id, listed=listed))
             continue
-        key = item.run.key
-        if key in seen:
-            problems.append(PROMPTS.text("duplicate_run", run_key=key))
-        seen.add(key)
+        if run_id in seen:
+            problems.append(PROMPTS.text("duplicate_run", run_id=run_id))
+        seen.add(run_id)
         if judged.score not in _SCORES:
-            problems.append(PROMPTS.text("bad_score", run_key=key))
+            problems.append(PROMPTS.text("bad_score", run_id=run_id))
         fails = [c for c in judged.checks if c.outcome == "failed"]
         if judged.score < 1 and not fails:
-            problems.append(PROMPTS.text("score_without_failure", run_key=key))
+            problems.append(PROMPTS.text("score_without_failure", run_id=run_id))
         if judged.score >= 1 and fails:
-            problems.append(PROMPTS.text("failure_with_full_score", run_key=key))
+            problems.append(PROMPTS.text("failure_with_full_score", run_id=run_id))
         for check in fails:
             if not check.evidence or not check.evidence.strip():
-                problems.append(PROMPTS.text("missing_evidence", run_key=key, check=check.check))
-            elif compact(check.evidence) not in source:
-                problems.append(PROMPTS.text("evidence_not_found", run_key=key, check=check.check))
+                problems.append(PROMPTS.text("missing_evidence", run_id=run_id, check=check.check))
     for item in runs:
-        if item.run.key not in seen:
-            problems.append(PROMPTS.text("missing_run", run_key=item.run.key))
+        if item.run_id not in seen:
+            problems.append(PROMPTS.text("missing_run", run_id=item.run_id))
     return problems
 
 
@@ -166,7 +142,6 @@ class NodeEvaluator:
         *,
         catalog: NodeCatalog,
         client: NodeTraceClient,
-        reference: Reference | None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._llm = llm
@@ -174,9 +149,6 @@ class NodeEvaluator:
         self._log = logger
         self._catalog = catalog
         self._client = client
-        self._index = CatalogIndex.for_reference(
-            reference, namespaces=settings.evaluation.catalog_namespaces
-        )
         self._now = now or (lambda: datetime.now(UTC))
         node_settings = settings.evaluation.node_evaluation
         self._api = asyncio.Semaphore(node_settings.max_concurrency)
@@ -184,7 +156,16 @@ class NodeEvaluator:
         self._max_chars = node_settings.max_node_chars
 
     async def evaluate(self, cases: Sequence[NodeCase]) -> NodeEvaluationReport:
-        questions = list(await asyncio.gather(*(self._question(case) for case in cases)))
+        digest = node_information_hash(self._catalog)
+        self._log.info(
+            "Node information %s: product %s, %d node(s): %s",
+            digest,
+            self._catalog.product,
+            len(self._catalog.nodes),
+            ", ".join(n.id for n in self._catalog.nodes),
+        )
+        traces = await self._traces(cases)
+        questions = list(await asyncio.gather(*(self._question(case, traces) for case in cases)))
         return NodeEvaluationReport(
             created_at=self._now(),
             product=self._catalog.product,
@@ -194,19 +175,42 @@ class NodeEvaluator:
             unmatched_nodes=dict(
                 sorted(Counter(name for q in questions for name in q.other_nodes).items())
             ),
+            node_information_hash=digest,
+            traces_unavailable=sum(1 for q in questions if q.trace_status is not TraceStatus.OK),
         )
 
-    async def fetch_trace(self, session_id: str) -> NodeTrace:
-        async with self._api:
-            return await self._client.node_trace(session_id)
+    async def _traces(self, cases: Sequence[NodeCase]) -> dict[str, NodeTrace | str]:
+        """session id -> trace or why it is unavailable, fetched in batches."""
+        ids = list(dict.fromkeys(c.execution.session_id for c in cases if c.execution.session_id))
+        size = self._client.batch_size
+        chunks = [ids[i : i + size] for i in range(0, len(ids), size)]
+        self._log.info(
+            "Node traces: %d session(s) in %d call(s) of up to %d", len(ids), len(chunks), size
+        )
+        out: dict[str, NodeTrace | str] = {}
+        for found in await asyncio.gather(*(self._fetch(chunk) for chunk in chunks)):
+            out.update(found)
+        return out
 
-    async def _question(self, case: NodeCase) -> QuestionNodeEvaluation:
+    async def _fetch(self, session_ids: list[str]) -> dict[str, NodeTrace | str]:
+        async with self._api:
+            with trace_subject(f"node traces {session_ids[0]}.. ({len(session_ids)})"):
+                try:
+                    return await self._client.node_traces(session_ids)
+                except NodeTraceError as exc:
+                    return {session_id: str(exc) for session_id in session_ids}
+
+    async def _question(
+        self, case: NodeCase, traces: dict[str, NodeTrace | str]
+    ) -> QuestionNodeEvaluation:
         with trace_subject(case.question.question_id):
-            result = await self._question_inner(case)
+            result = await self._question_inner(case, traces)
         _record(result)
         return result
 
-    async def _question_inner(self, case: NodeCase) -> QuestionNodeEvaluation:
+    async def _question_inner(
+        self, case: NodeCase, traces: dict[str, NodeTrace | str]
+    ) -> QuestionNodeEvaluation:
         execution = case.execution
         base: dict[str, Any] = {
             "question_id": case.question.question_id,
@@ -217,48 +221,52 @@ class NodeEvaluator:
             return QuestionNodeEvaluation(
                 **base, trace_status=TraceStatus.UNAVAILABLE, trace_note="no session id recorded"
             )
-        try:
-            trace = await self.fetch_trace(execution.session_id)
-        except NodeTraceError as exc:
-            self._log.warning("%s: node trace unavailable: %s", case.question.question_id, exc)
+        trace = traces.get(execution.session_id, "node trace not fetched")
+        if isinstance(trace, str):
+            self._log.warning("%s: node trace unavailable: %s", case.question.question_id, trace)
             return QuestionNodeEvaluation(
-                **base, trace_status=TraceStatus.UNAVAILABLE, trace_note=str(exc)
+                **base, trace_status=TraceStatus.UNAVAILABLE, trace_note=trace
             )
         ctx = CheckContext(
-            trace=trace,
-            supported=_supported(case.scenario),
-            catalog=self._index,
-            pack=case.pack,
-            evaluation=case.evaluation,
-            final_artifact=final_artifact(execution, trace),
+            trace=trace, supported=_supported(case.scenario), evaluation=case.evaluation
         )
+        ordered = sorted(trace.node_runs, key=lambda r: r.seq)
+        matched = [(run, self._catalog.node(run.node)) for run in ordered]
+        last = {spec.id: run.seq for run, spec in matched if spec is not None}
         judged: list[JudgedRun] = []
         others: list[NodeRun] = []
-        for run in sorted(trace.node_runs, key=lambda r: r.seq):
-            spec = self._catalog.node(run.node)
+        for run, spec in matched:
             if spec is None:
                 others.append(run)
                 continue
-            judged.append(JudgedRun(spec, run, code_checks(spec, run, ctx)))
-        drafts, judge_note = await self._judge(case, trace, ctx, judged, others)
+            checks = code_checks(spec, run, ctx, last=last[spec.id] == run.seq)
+            judged.append(JudgedRun(f"R{len(judged) + 1}", spec, run, checks))
+        drafts, judge_note = await self._judge(case, trace, judged, others)
         runs = [self._result(item, drafts.get(item.run.key), judge_note) for item in judged]
         present = {item.spec.id for item in judged}
-        first = next((r.node for r in runs if _own_failure(r)), None)
+        first = next((r.node for r in runs if own_failure(r)), None)
+        other_nodes = sorted({run.node for run in others})
+        outcome = answer_failed(execution, case.evaluation, case.scenario)
+        attribution = attribute(runs, outcome, other_nodes)
         return QuestionNodeEvaluation(
             **base,
             trace_status=TraceStatus.OK,
             runs=runs,
             not_run=[n.id for n in self._catalog.nodes if n.id not in present],
-            other_nodes=sorted({run.node for run in others}),
+            other_nodes=other_nodes,
             first_failing_node=first,
             judge_note=judge_note,
+            answer_failed=outcome,
+            root_cause_node=attribution.root_cause_node,
+            attribution_note=attribution.note,
+            minor_defects=attribution.minor_defects,
+            review_flags=attribution.review_flags,
         )
 
     async def _judge(
         self,
         case: NodeCase,
         trace: NodeTrace,
-        ctx: CheckContext,
         judged: Sequence[JudgedRun],
         others: Sequence[NodeRun],
     ) -> tuple[dict[str, RunDraft], str | None]:
@@ -267,7 +275,7 @@ class NodeEvaluator:
         to_judge = [item for item in judged if item.spec.rubric]
         if not to_judge:
             return {}, None
-        context = self._context(case, trace, ctx)
+        context = self._context(case, trace)
         qid = case.question.question_id
         try:
             return await self._judge_call(context, to_judge, others, f"{qid} node judge"), None
@@ -302,7 +310,6 @@ class NodeEvaluator:
         subject: str,
     ) -> dict[str, RunDraft]:
         system, user = build_node_judge_prompt(context, runs, others, self._max_chars)
-        source = compact(user)
         async with self._calls:
             with trace_subject(subject):
                 draft = await generate_structured(
@@ -311,49 +318,36 @@ class NodeEvaluator:
                     user,
                     NodeJudgeDraft,
                     max_retries=self._settings.llm.max_validation_retries,
-                    post_validate=lambda d: judge_problems(d, runs, source),
+                    post_validate=lambda d: judge_problems(d, runs),
                     cumulative_feedback=True,
                 )
-        lookup = run_lookup(runs)
-        return {
-            lookup[(_norm(d.node), d.run)].run.key: d
-            for d in draft.node_runs
-            if (_norm(d.node), d.run) in lookup
-        }
+        by_id = {item.run_id: item for item in runs}
+        return {by_id[d.run_id].run.key: d for d in draft.node_runs if d.run_id in by_id}
 
-    def _context(self, case: NodeCase, trace: NodeTrace, ctx: CheckContext) -> JudgeContext:
-        evaluation = case.evaluation
-        verdict = (
-            f"{evaluation.verdict.value}: {evaluation.verdict_reason or ''}".strip()
-            if evaluation is not None and evaluation.verdict is not None
-            else "not judged"
-        )
-        findings = (
+    def _context(self, case: NodeCase, trace: NodeTrace) -> JudgeContext:
+        """Blind to the answer evaluation (no verdict, no findings: D271). Cheat sheet and schema
+        are fitted without cutting a rule."""
+        tables: object = (
             [
-                {"metric": f.category, "severity": f.severity.value, "finding": f.description}
-                for f in evaluation.findings
-                if f.exempted_by is None
+                {
+                    "name": t.name,
+                    "rules": t.rules,
+                    "why": t.why,
+                    "columns": [c.name for c in t.columns],
+                }
+                for t in case.pack.tables
             ]
-            if evaluation is not None
+            if case.pack is not None
             else []
         )
-        cheat_sheet: object = (
-            {
-                "tables": [
-                    {
-                        "name": t.name,
-                        "columns": [c.name for c in t.columns],
-                        "rules": t.rules,
-                        "why": t.why,
-                    }
-                    for t in case.pack.tables
-                ],
-                "joins": [j.model_dump(mode="json") for j in case.pack.joins],
-                "rules": [f"{r.id}: {r.rule}" for r in case.pack.rules],
-            }
-            if case.pack is not None
-            else "-"
+        cheat_sheet = (
+            fit_tables(tables, self._max_chars) if isinstance(tables, list) and tables else "-"
         )
+        if case.pack is not None and (case.pack.joins or case.pack.rules):
+            cheat_sheet += " joins: " + bounded_json(
+                [j.model_dump(mode="json") for j in case.pack.joins], self._max_chars // 2
+            )
+            cheat_sheet += " rules: " + "; ".join(f"{r.id}: {r.rule}" for r in case.pack.rules)
         return JudgeContext(
             question=case.question.utterance,
             turns="; ".join(f"{t.turn} {t.kind}: {t.text}" for t in trace.turns) or "-",
@@ -361,12 +355,10 @@ class NodeEvaluator:
             capability=case.scenario.capability.value,
             ambiguity=case.question.question_characteristics.ambiguity_level.value,
             criteria="; ".join(case.scenario.success_criteria),
-            tables=bounded_json(cheat_sheet, self._max_chars),
-            schema=bounded_json(_schema_summary(trace), self._max_chars * 3),
+            tables=cheat_sheet,
+            schema=fit_tables(_schema_summary(trace), self._max_chars * 3),
             response_type=trace.final.response_type or "unknown",
-            final=bounded_json(ctx.final_artifact or trace.final.response, self._max_chars),
-            verdict=verdict,
-            findings=bounded_json(findings, self._max_chars) if findings else "none",
+            final=bounded_json(trace.final.response, self._max_chars),
         )
 
     @staticmethod
@@ -381,7 +373,7 @@ class NodeEvaluator:
                     check=c.check,
                     source=CheckSource.LLM,
                     outcome=CheckOutcome(c.outcome),
-                    detail=draft.reason,
+                    detail=c.why or draft.reason,
                     evidence=c.evidence,
                 )
                 for c in draft.checks
@@ -434,6 +426,7 @@ class NodeEvaluator:
     def _kpis(self, questions: Sequence[QuestionNodeEvaluation]) -> list[NodeKpi]:
         traced = [q for q in questions if q.trace_status is TraceStatus.OK]
         first = Counter(q.first_failing_node for q in traced if q.first_failing_node)
+        roots = Counter(q.root_cause_node for q in traced if q.root_cause_node)
         out = []
         for spec in self._catalog.nodes:
             runs = [r for q in traced for r in q.runs if r.node == spec.id]
@@ -445,11 +438,12 @@ class NodeEvaluator:
                     name=spec.name,
                     runs_scored=len(scored),
                     passed=passed,
-                    failed_own=sum(1 for r in scored if _own_failure(r)),
+                    failed_own=sum(1 for r in scored if own_failure(r)),
                     inherited=sum(1 for r in scored if r.inherited),
                     inconclusive=sum(1 for r in runs if r.status is NodeRunStatus.INCONCLUSIVE),
                     questions_not_run=sum(1 for q in traced if spec.id in q.not_run),
                     first_failure=first.get(spec.id, 0),
+                    root_causes=roots.get(spec.id, 0),
                     pass_rate=round(passed / len(scored), 4) if scored else None,
                     mean_score=(
                         round(sum(r.score or 0.0 for r in scored) / len(scored), 4)
@@ -472,16 +466,33 @@ class NodeEvaluator:
         return {node: dict(counts) for node, counts in out.items()}
 
 
+def node_information_hash(catalog: NodeCatalog) -> str:
+    """Identifies the node information a run was judged with (shown on the report and in
+    run.log), so an edited file that was not saved to the run is noticed (D271)."""
+    return hashlib.sha256(catalog.model_dump_json().encode("utf-8")).hexdigest()[:12]
+
+
 def _record(result: QuestionNodeEvaluation) -> None:
-    """One NODE EVALUATION TRACE block per question in run.log (scores, reasons, checks)."""
+    """One NODE EVALUATION TRACE block per question in run.log (scores, reasons, checks with their
+    own evidence, attribution). A question without a trace shows only why: nothing was judged."""
+    session = f"session {result.session_id or '-'}"
     if result.trace_status is not TraceStatus.OK:
-        detail = f"no node trace: {result.trace_note}"
+        record_node_trace(
+            "NODE EVALUATION TRACE",
+            result.question_id,
+            f"NO NODE TRACE - not judged, excluded from node figures · {session}",
+            [("REASON", result.trace_note or "unknown")],
+        )
+        return
+    outcome = {True: "failed", False: "passed", None: "not decided"}[result.answer_failed]
+    if result.root_cause_node:
+        detail = f"root cause: {result.root_cause_node}"
     else:
-        detail = f"first failing node: {result.first_failing_node or 'none'}"
+        detail = result.attribution_note or "no root cause"
     record_node_trace(
         "NODE EVALUATION TRACE",
         result.question_id,
-        f"{detail} · session {result.session_id or '-'}",
+        f"answer {outcome} · {detail} · {session}",
         [
             (
                 "NODE RUNS",
@@ -495,6 +506,7 @@ def _record(result: QuestionNodeEvaluation) -> None:
                         "reason": r.reason,
                         "checks": [
                             f"[{c.source.value}] {c.check}: {c.outcome.value} - {c.detail}"
+                            + (f" | evidence: {c.evidence}" if c.evidence else "")
                             + (f" (score cap {c.score_cap:g})" if c.score_cap is not None else "")
                             for c in r.checks
                         ],
@@ -502,6 +514,8 @@ def _record(result: QuestionNodeEvaluation) -> None:
                     for r in result.runs
                 ],
             ),
+            ("MINOR DEFECTS", result.minor_defects or None),
+            ("REVIEW FLAGS", result.review_flags or None),
             ("NOT RUN (evaluated nodes absent from the trace)", result.not_run or None),
             ("OTHER TRACE NODES (context, not scored)", result.other_nodes or None),
             ("NODE JUDGE", result.judge_note or "ok"),
@@ -510,33 +524,26 @@ def _record(result: QuestionNodeEvaluation) -> None:
 
 
 def _schema_summary(trace: NodeTrace) -> list[dict[str, object]]:
-    """The retrieved schemas without column descriptions (names, types, rules, formulas)."""
-    out: list[dict[str, object]] = []
+    """The retrieved schemas without column descriptions (names, rules, formulas); a table
+    retrieved again in a later attempt is listed once (latest attempt, every attempt named)."""
+    out: dict[str, dict[str, object]] = {}
     for schema in trace.retrieved_schemas:
         for table in schema.get("tables", []) or []:
             if not isinstance(table, dict):
                 continue
-            out.append(
-                {
-                    "attempt": schema.get("schema_attempt"),
-                    "name": table.get("name"),
-                    "columns": [
-                        c.get("name") for c in table.get("columns", []) if isinstance(c, dict)
-                    ],
-                    "rules": table.get("rules", []),
-                    "calculated_fields": table.get("calculated_fields", []),
-                }
-            )
-    return out
-
-
-def _own_failure(run: NodeRunResult) -> bool:
-    return (
-        run.status is NodeRunStatus.SCORED
-        and run.score is not None
-        and run.score < 1
-        and not run.inherited
-    )
+            name = str(table.get("name"))
+            attempts = out.get(name, {}).get("attempts", [])
+            out[name] = {
+                "name": name,
+                "attempts": [
+                    *(attempts if isinstance(attempts, list) else []),
+                    schema.get("schema_attempt"),
+                ],
+                "rules": table.get("rules", []),
+                "calculated_fields": table.get("calculated_fields", []),
+                "columns": [c.get("name") for c in table.get("columns", []) if isinstance(c, dict)],
+            }
+    return list(out.values())
 
 
 def _supported(scenario: Scenario) -> bool | None:

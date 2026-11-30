@@ -26,6 +26,10 @@
 #      "node_runs": [{"seq": 1, "node": "intent_classification", "run": 1, "turn": 1,
 #                     "status": "success" | "error", "error": null, "duration_ms": 4750,
 #                     "input": {...node's own inputs}, "output": {...node's own outputs}}]}
+#     A list a node outputs for a later step to choose from (e.g. the categorical_values of
+#     entity_validation's mappings) is judged as CANDIDATES, never as the value finally applied;
+#     when the product can expose the final value, give it its own output field (e.g.
+#     resolved_values / applied_values) and the Node Judge judges that.
 #     status other than "complete" (or HTTP != 200) = trace unavailable for that question
 #     (recorded, never fatal). Unknown fields are ignored.
 #   raw_url (GET) -> the full raw session log (any JSON or text); used only by RCA. Repeated long

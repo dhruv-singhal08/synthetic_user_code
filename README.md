@@ -479,6 +479,12 @@ failed questions. Off by default; it never changes the answer evaluation, its sc
    requirements repeated for every item of the question's frozen evaluation contract
    (success criteria, plan deliverables / filters, Reference Spec tables / columns / joins /
    rules / documents). Node API headers that carry credentials must be `${ENV_VAR}` references.
+   Write each check so that it says what counts as passed, failed and not applicable, and so
+   that a blocking failure means a wrong result (D276): in the Insights file a plan filter may
+   be encoded by a table, metric or rule instead of a value mapping (`EM-F`, `EV-F`, `SG-F`),
+   retrieved categorical values are candidates, not the applied value (`EV-3`, `EV-F`), and a
+   display-only rule breach is minor (`SG-4D`) while a result-changing one blocks (`SG-4`,
+   `SG-R`).
 2. **Node accuracy** (grounded like the answer evaluation, D274) runs when you press "Run node
    evaluation" after the Evaluate step (never from Run all):
    - per question, code fixes the node contract BEFORE reading any trace (logged as NODE

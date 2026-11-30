@@ -17,13 +17,20 @@
 #   - requirements: the node's own rules, written from its prompt (id, check, severity);
 #   - grounded: one check per item of the question's frozen evaluation contract, e.g. every
 #     filter of the question plan (FILTER-1 "market = UK") or every cheat-sheet table (TABLE-01).
-#   The Node Judge (one LLM call per node and question, blind to the answer verdict) decides each
-#   requirement for each run: passed / failed / not_applicable (only when conditional: true) /
-#   unresolved, citing evidence ids (R3.output.selected_tables[0], SCHEMA[1].rules[4], TURN[2])
-#   that code verifies exist. Code then scores the run: a failed blocking requirement or a failed
-#   code check = 0, a failed minor requirement = 0.5, otherwise 1; a failed answer metric
-#   (final_answer_metrics) caps the node's last run. Every score comes with its failed
-#   requirement ids, reasons and evidence.
+#   The Node Judge (one LLM call per question by default, judge_scope in the app config; blind
+#   to the answer verdict) decides each requirement for each run: passed / failed /
+#   not_applicable (only when conditional: true) / unresolved, citing evidence ids
+#   (R3.output.selected_tables[0], SCHEMA[1].rules[4], TURN[2]) that code verifies exist; a run
+#   is judged on its own input, earlier runs, the retrieved schema and the turns, never on a
+#   later run. Code then scores the run: a failed blocking requirement or a failed code check =
+#   0, a failed minor requirement = 0.5, otherwise 1; a failed answer metric
+#   (final_answer_metrics) caps the node's last run at the metric's score. Every score comes
+#   with its failed requirement ids, reasons and evidence.
+#
+# WRITING A CHECK: say what counts as passed, failed and (conditional) not_applicable, and make
+#   a blocking failure mean a wrong result. A plan filter can be encoded by a table, metric or
+#   rule instead of a value mapping; a list of retrieved candidates is not a final choice; a
+#   display-only rule breach is minor (see EM-F, EV-F and SG-4 / SG-4D below).
 #
 # NODES (only these are scored; other node_runs, e.g. categorical_retrieval, are context)
 #   id / aliases:  the "node" name in node_runs, EXACTLY as the trace writes it. Trace names
@@ -197,7 +204,10 @@ nodes:
         check: >-
           Every meaningful entity is extracted (metric, derived metric, dimension, categorical
           filter, numerical filter, temporal); user self-references (I, my, our company, my
-          program) and SQL control words (top N, total, sum, highest, most) are not entities.
+          program) and SQL control words (top N, total, sum, highest, most) are not entities. A
+          domain, category or basis word that the selected tables, a metric, a calculated field
+          or a table rule already encodes (e.g. "lodging" when the lodging table is selected)
+          need not be a separate entity.
       - id: EM-2
         severity: minor
         check: >-
@@ -233,12 +243,27 @@ nodes:
           missing_slots lists only truly missing metric slots; no grouping slot for a plain
           top-N request.
     grounded:
+      # A question-plan filter is not always a column value: many are domain or category terms
+      # that this product encodes by choosing a table, metric, calculated field or rule-driven
+      # SQL pattern, not by a categorical entity mapping (the mapper's prompt: categorical
+      # filters are values of VARCHAR / TEXT columns written in the question).
       - id: EM-F
         source: plan_filters
         severity: blocking
+        conditional: true
         check: >-
-          this filter is extracted as an entity and mapped to a column of the retrieved schema
-          that holds it.
+          this filter reaches the node's work. passed: it is extracted as an entity mapped to a
+          column of the retrieved schema that holds it, OR the selected tables, a metric or
+          calculated field, or a table rule or default of the retrieved schema already encodes
+          it (cite that table, field or rule); domain, category and basis terms (e.g. lodging,
+          hotel, airline, restaurant, ground transport, a currency such as USD or EUR, positive
+          or USD transactions) do not fail when encoded that way instead of as a separate
+          categorical mapping. failed: a filter the user stated on the population (card market,
+          account status, product, region, period or time window, a threshold such as over USD
+          500, any other categorical value the user named) is neither mapped nor encoded as
+          above. not_applicable: only for a domain, category or basis term that is not a value
+          of any retrieved column and that no table, field or rule this node saw encodes (it is
+          left to the SQL pattern; say so).
       - id: EM-D
         source: plan_deliverables
         severity: blocking
@@ -252,6 +277,11 @@ nodes:
       Validates and corrects the entity-to-column mappings, decides PASS or FAIL
       (invalid_or_unmapped / missing_required_info / ambiguous_entity) and, when needed, asks
       the user one business-friendly clarification question.
+    # categorical_values in its mappings (e.g. output.approved_mappings[*].mappings[*].
+    # categorical_values) are CANDIDATES retrieved from the database: the SQL step picks the
+    # relevant ones ("treat them as candidate values only, not mandatory filters"). They are not
+    # the final, applied filter value; a trace field naming a final value (e.g. resolved_values /
+    # applied_values) is preferred when the product provides one.
     allowed_values:
       output.validation_status: [PASS, FAIL]
       output.failure_type: [invalid_or_unmapped, missing_required_info, ambiguous_entity, none]
@@ -284,10 +314,18 @@ nodes:
       - id: EV-3
         severity: blocking
         check: >-
-          A categorical entity with a matching retrieved value is mapped to that exact value;
-          approved and corrected mappings use only tables and columns of the retrieved schema;
-          when an entity is mapped to several columns but the user's term clearly means one, the
-          mapping is corrected instead of asking.
+          Each categorical entity it approves is mapped to a column of the retrieved schema that
+          holds it, and at least one retrieved value matches the user's term (exactly, as an
+          obvious synonym or abbreviation, through a table rule or default, or with only a
+          qualifier word added or dropped, e.g. active -> A, North America -> NORTH AMERICA); a
+          correction picks the matching value; approved and corrected mappings use only tables
+          and columns of the retrieved schema; when an entity is mapped to several columns but
+          the user's term clearly means one, the mapping is corrected instead of asking. The
+          categorical_values of a mapping are candidates, not the final filter value: other
+          candidates beside the matching one are not a defect. failed only for a wrong column,
+          an approved entity that no retrieved value matches, or a correction to a value that
+          contradicts the user's term; unresolved when candidate lists are the only reason for
+          concern.
       - id: EV-4
         severity: minor
         conditional: true
@@ -308,8 +346,17 @@ nodes:
         severity: blocking
         conditional: true
         check: >-
-          when the run PASSes, this filter is in the approved or corrected mappings with its
-          matching value (not applicable to a run that correctly FAILs).
+          when the run PASSes, this filter is not lost: an approved or corrected mapping carries
+          it (a column that holds it, with a value matching the user's term among its
+          candidates, including by synonym, abbreviation, table rule or default), or the
+          selected tables, a metric, a calculated field or a table rule already encode it (a
+          domain, category or basis term; cite it). A candidate list broader than the requested
+          value (e.g. NORTH AMERICA among other regions, A and C for account status) is NOT a
+          failure; when the output has a final, applied or resolved value, judge that value.
+          failed only when the PASS loses the filter, maps it to a wrong column, or no
+          candidate matches it; unresolved when candidate lists are the only reason for
+          concern. not_applicable to a run that correctly FAILs, or to a domain term no table,
+          field or rule this node saw encodes.
 
   - id: sql_generation
     name: SQL generation
@@ -336,12 +383,26 @@ nodes:
           cg_id IN ('DUMMY') is in the WHERE clause of every SELECT that uses a table with a
           cg_id column, on every joined base table (also with INNER JOIN), not in a join
           condition and not neutralised by OR / NOT / CASE; 'DUMMY' is used on no other column.
+      # Severity split (D276): a rule breach that changes the result is blocking (SG-4, SG-R);
+      # a breach of display / output standardization only is minor (SG-4D), as the answer
+      # evaluation passes it with a medium finding. A failed answer metric still caps the last
+      # run (final_answer_metrics), so a hard rules_adherence failure scores it 0.
       - id: SG-4
         severity: blocking
         check: >-
           Follows the table rules and calculated-field formulas shown in its input or the
-          retrieved schema (default columns, currency or cast rules, metric formulas, the
-          default date column).
+          retrieved schema wherever they change the result: default metric or column, metric
+          formulas, currency or cast rules, the default date column and period convention,
+          population, privacy and safety rules. A breach of a display or output-standardization
+          rule only (standard columns shown, aliases, labels, units, formatting) is SG-4D, not
+          a failure of SG-4.
+      - id: SG-4D
+        severity: minor
+        conditional: true
+        check: >-
+          Follows the display and output-standardization rules shown in its input or the
+          retrieved schema (standard cardmember or detail columns to show, column aliases,
+          labels, units, formatting); not applicable when no such rule applies to the question.
       - id: SG-5
         severity: blocking
         check: >-
@@ -369,7 +430,13 @@ nodes:
       - id: SG-F
         source: plan_filters
         severity: blocking
-        check: this filter is applied with its exact (or matching retrieved) value.
+        check: >-
+          this filter is applied with its exact (or matching retrieved) value, or encoded by the
+          table, metric, calculated field or table rule the SQL uses (a domain, category or
+          basis term such as lodging, airline or a currency). A period or time window covers
+          exactly the requested range with the date column and period convention the table
+          rules give (e.g. "so far this year" bounded up to the current period as the rules
+          define it, not just year = current year).
       - id: SG-D
         source: plan_deliverables
         severity: blocking
@@ -380,8 +447,11 @@ nodes:
         severity: blocking
         conditional: true
         check: >-
-          when this rule applies to the question, the SQL follows it (not applicable when the
-          question does not touch what the rule governs).
+          when this rule changes the result of this question (metric, table, column, population
+          or filter, time window, privacy or safety, valid SQL), the SQL follows it. not
+          applicable when the question does not touch what the rule governs or the rule only
+          sets display or output standardization (judged by SG-4D); a display-only breach of
+          this rule is not a failure of SG-R.
 
   - id: sql_query_validator_llm_as_judge
     # Other exact names the trace may use for this node (e.g. a subgraph-prefixed name).

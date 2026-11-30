@@ -28,6 +28,7 @@ from synthetic_user.models.node_eval import (
     NodeRunResult,
     NodeRunStatus,
     NodeTrace,
+    Severity,
     TraceApi,
     TraceStatus,
 )
@@ -261,7 +262,14 @@ def _llm(judge: Any, calls: int = 30) -> FakeLLMClient:
 
 
 def _case(
-    scenario: Scenario, pack: ReferencePack, session: str | None, verdict: str = "fail"
+    scenario: Scenario,
+    pack: ReferencePack,
+    session: str | None,
+    verdict: str = "fail",
+    *,
+    utterance: str = "Top card spenders in the UK?",
+    filters: tuple[tuple[str, str], ...] = (("market", "UK"),),
+    metrics: dict[str, float] | None = None,
 ) -> NodeCase:
     question = QuestionCase.model_validate(
         {
@@ -270,7 +278,7 @@ def _case(
             "persona_id": "p",
             "mode": "grounded",
             "reference_pack_id": scenario.reference_pack_id,
-            "utterance": "Top card spenders in the UK?",
+            "utterance": utterance,
             "intended_goal": scenario.business_goal,
             "intent": {"task_type": "ranking"},
             "question_characteristics": {
@@ -280,7 +288,7 @@ def _case(
             },
             "plan": {
                 "deliverables": [{"action": "rank", "subject": "card spenders", "limit": 10}],
-                "filters": [{"name": "market", "value": "UK"}],
+                "filters": [{"name": name, "value": value} for name, value in filters],
             },
             "evaluation_context": evaluation_context(["c"], reference_spec=pack_spec(pack)),
         }
@@ -311,7 +319,10 @@ def _case(
             "mode": "grounded",
             "verdict": verdict,
             "evaluation_status": "evaluated",
-            "metrics": {"semantic_correctness": {"status": "scored", "score": 0, "rationale": "x"}},
+            "metrics": {
+                metric: {"status": "scored", "score": score, "rationale": f"{metric} {score:g}"}
+                for metric, score in (metrics or {"semantic_correctness": 0}).items()
+            },
         }
     )
     return NodeCase(question, scenario, pack, execution, evaluation)
@@ -984,3 +995,439 @@ async def test_node_scope_makes_one_call_per_node(
     report = await evaluator.evaluate([_case(sample_scenarios[0], sample_packs[0], "S1")])
     assert len(llm.calls) == 5 and report.judge_scope == "node"
     assert all(c.user.count("### NODE ") == 1 for c in llm.calls)
+
+
+# --- the shipped Insights rubric (D276): domain terms, candidate values, rule severity --------
+
+INSIGHTS_QUESTION = (
+    "Show the total lodging spend of active accounts in the UNITED KINGDOM card market last "
+    "month, converted to EUR."
+)
+INSIGHTS_FILTERS = (
+    ("card market", "UNITED KINGDOM"),
+    ("account status", "active"),
+    ("spend category", "lodging"),
+    ("currency", "EUR"),
+    ("period", "last month"),
+)
+INSIGHTS_TABLES = ["gcsinsight.lodging_spend", "gcsinsight.exchange_rates"]
+INSIGHTS_SQL = (
+    "SELECT SUM(l.billed_amount * x.rate) AS total_lodging_spend_eur FROM gcsinsight.lodging_spend"
+    " l JOIN gcsinsight.exchange_rates x ON x.bill_month = l.bill_month WHERE l.card_market ="
+    " 'UNITED KINGDOM' AND l.acct_sta_in = 'A' AND x.to_currency = 'EUR' AND l.bill_month ="
+    " DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y%m') AND l.cg_id IN ('DUMMY') AND"
+    " x.cg_id IN ('DUMMY')"
+)
+INSIGHTS_ENTITIES: list[dict[str, Any]] = [
+    {"entity_text": "total spend", "entity_type": "metric", "column": "billed_amount"},
+    {"entity_text": "UNITED KINGDOM", "entity_type": "categorical_filter", "column": "card_market"},
+    {"entity_text": "active", "entity_type": "categorical_filter", "column": "acct_sta_in"},
+    {"entity_text": "last month", "entity_type": "temporal", "column": "bill_month"},
+]
+# retrieved for the SQL step to choose from: the matching value plus others
+INSIGHTS_CANDIDATES = {"UNITED KINGDOM": ["UNITED KINGDOM", "UNITED STATES"], "active": ["A", "C"]}
+SCHEMA_TABLES: dict[str, dict[str, list[str]]] = {
+    "gcsinsight.lodging_spend": {
+        "columns": ["billed_amount", "card_market", "acct_sta_in", "bill_month", "cg_id"],
+        "rules": [
+            "billed_amount is the default spend amount, in USD.",
+            "Detail requests show the cardmember name and the masked CM15 number.",
+        ],
+    },
+    "gcsinsight.exchange_rates": {
+        "columns": ["bill_month", "to_currency", "rate", "cg_id"],
+        "rules": ["Convert a USD amount with rate where to_currency is the requested currency."],
+    },
+    "gcsinsight.airline_spend": {
+        "columns": ["billed_amount", "card_market", "bill_year", "bill_month", "cg_id"],
+        "rules": ["Year-to-date runs from the first bill_month of the year to the current one."],
+    },
+}
+ANSWER_PASSED = {"semantic_correctness": 1.0, "rules_adherence": 1.0, "schema_faithfulness": 1.0}
+VALIDATOR = "sql_query_validator_llm_as_judge"
+
+
+def _shipped_catalog() -> NodeCatalog:
+    text = (REPO_ROOT / "config" / "products" / "generate_sql.nodes.yaml").read_text("utf-8")
+    return parse_node_catalog(text)
+
+
+def _insights_trace(
+    utterance: str,
+    *,
+    tables: list[str],
+    entities: list[dict[str, Any]],
+    candidates: dict[str, list[str]],
+    sql: str,
+) -> dict[str, Any]:
+    """One session of the Insights agent as its trace API returns it: R1 intent, R2 toxicity,
+    R3 table selection, R4 entity mapper, R5 categorical retrieval (context only), R6 entity
+    validation, R7 SQL generation, R8 SQL validator."""
+    run = {"turn": 1, "status": "success"}
+    table = tables[0]
+    mapped = [
+        {
+            "entity_text": e["entity_text"],
+            "entity_type": e["entity_type"],
+            "mappings": [{"table": table, "column": e["column"]}],
+        }
+        for e in entities
+    ]
+    approved = [
+        {
+            "entity_text": e["entity_text"],
+            "mappings": [
+                {
+                    "table": table,
+                    "column": e["column"],
+                    "categorical_values": candidates[e["entity_text"]],
+                }
+            ],
+        }
+        for e in entities
+        if e["entity_text"] in candidates
+    ]
+    steps: list[tuple[str, dict[str, Any] | None, dict[str, Any]]] = [
+        (
+            "intent_classification",
+            {"input": utterance, "conversation_history": ""},
+            {
+                "turn_type": "single_turn",
+                "standalone_query": "NA",
+                "intent": "data_query",
+                "query_type": "direct_query",
+            },
+        ),
+        ("toxicity_detection", {"input": utterance}, {"is_toxic": False}),
+        (
+            "context_retrieval",
+            {"processed_input": utterance},
+            {"selected_tables": tables, "in_scope": "yes", "date_validation": "valid"},
+        ),
+        ("entity_mapper", {"query": utterance}, {"entities": mapped, "missing_slots": []}),
+        ("categorical_retrieval", None, {"values": candidates}),
+        (
+            "entity_validation",
+            {"query_text": utterance, "categorical_output": candidates},
+            {
+                "validation_status": "PASS",
+                "failure_type": "none",
+                "failure_reason": "",
+                "updated_mappings": [],
+                "approved_mappings": approved,
+            },
+        ),
+        ("sql_generation", {"input": utterance}, {"sql_query": sql}),
+        (VALIDATOR, {"sql_query": sql}, {"verdict": "PASS", "issues": [], "rewritten_query": None}),
+    ]
+    return {
+        "contract_version": "1.0",
+        "session_id": "S1",
+        "status": "complete",
+        "current_date": "2026-11-25",
+        "turns": [{"turn": 1, "kind": "question", "text": utterance}],
+        "final": {"response_type": "sql", "response": sql, "turn": 1},
+        "retrieved_schemas": [
+            {
+                "schema_attempt": 1,
+                "tables": [
+                    {
+                        "name": name,
+                        "columns": [{"name": c} for c in SCHEMA_TABLES[name]["columns"]],
+                        "rules": SCHEMA_TABLES[name]["rules"],
+                    }
+                    for name in tables
+                ],
+            }
+        ],
+        "node_runs": [
+            {**run, "seq": seq, "node": node, "output": output}
+            | ({"input": given} if given is not None else {})
+            for seq, (node, given, output) in enumerate(steps, start=1)
+        ],
+    }
+
+
+def _insights_evaluator(
+    llm: FakeLLMClient, settings: AppConfig, trace: dict[str, Any]
+) -> NodeEvaluator:
+    return NodeEvaluator(
+        llm,
+        settings,
+        logging.getLogger("test"),
+        catalog=_shipped_catalog(),
+        client=NodeTraceClient(TraceApi.model_validate(TRACE_API), _transport({"S1": trace})),
+        now=lambda: NOW,
+    )
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_the_shipped_rubric_assigns_the_intended_requirements(
+    sample_scenarios: list[Scenario], sample_packs: list[ReferencePack]
+) -> None:
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+    )
+    items = grounding_items(case.question, None)
+    nodes = {n.id: n for n in _shipped_catalog().nodes}
+    contract = {node: {c.id: c for c in node_contract(spec, items)} for node, spec in nodes.items()}
+    # every plan filter is a blocking mapper check that a table / metric / rule may satisfy
+    mapper = [contract["entity_mapper"][f"EM-F:FILTER-{i}"] for i in range(1, 6)]
+    assert all(c.severity is Severity.BLOCKING and c.conditional for c in mapper)
+    assert mapper[2].check.startswith("FILTER-3 (spend category = lodging): this filter reaches")
+    text = _flat(mapper[0].check)
+    for phrase in (
+        "the selected tables, a metric or calculated field, or a table rule or default",
+        "lodging, hotel, airline, restaurant, ground transport",
+        "card market, account status, product, region, period or time window",
+        "a threshold such as over USD 500",
+    ):
+        assert phrase in text, phrase
+    # entity validation: retrieved categorical values are candidates, not the applied value
+    validation = contract["entity_validation"]
+    assert "are candidates, not the final filter value" in _flat(validation["EV-3"].check)
+    evf = _flat(validation["EV-F:FILTER-5"].check)
+    assert "broader than the requested value" in evf and "is NOT a failure" in evf
+    assert "unresolved when candidate lists are the only reason for concern" in evf
+    # SQL rules: a result-changing breach blocks, a display-only one is minor
+    sql = contract["sql_generation"]
+    assert sql["SG-4"].severity is Severity.BLOCKING and not sql["SG-4"].conditional
+    assert sql["SG-4D"].severity is Severity.MINOR and sql["SG-4D"].conditional
+    rules = [c for c in sql.values() if c.requirement == "SG-R"]
+    assert [c.grounded_on for c in rules] == ["TABLE-RULE-01.01", "RULE-R1"]
+    assert all(c.severity is Severity.BLOCKING and c.conditional for c in rules)
+    assert "a display-only breach of this rule is not a failure of SG-R" in _flat(rules[0].check)
+    assert "not just year = current year" in _flat(sql["SG-F:FILTER-5"].check)
+    # genuine failures stay caught: the answer-metric caps and the validator's agreement
+    metrics = ["semantic_correctness", "rules_adherence", "schema_faithfulness"]
+    assert nodes["sql_generation"].final_answer_metrics == metrics
+    agreement = nodes[VALIDATOR].verdict_agreement
+    assert agreement is not None and agreement.in_scope_metrics == metrics
+
+
+async def test_domain_terms_and_candidate_values_do_not_fail_a_correct_run(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    trace = _insights_trace(
+        INSIGHTS_QUESTION,
+        tables=INSIGHTS_TABLES,
+        entities=INSIGHTS_ENTITIES,
+        candidates=INSIGHTS_CANDIDATES,
+        sql=INSIGHTS_SQL,
+    )
+    script: Script = {
+        # lodging: encoded by the table the earlier table-selection run chose
+        ("entity_mapper", "EM-F:FILTER-3"): ("passed", ["R3.output.selected_tables[0]"], None),
+        # EUR: encoded by the exchange-rate table and its conversion rule
+        ("entity_mapper", "EM-F:FILTER-4"): (
+            "passed",
+            ["R3.output.selected_tables[1]", "SCHEMA[1].rules[0]"],
+            None,
+        ),
+        ("entity_validation", "EV-F:FILTER-3"): (
+            "passed",
+            ["R3.output.selected_tables[0]"],
+            None,
+        ),
+        ("entity_validation", "EV-F:FILTER-4"): ("not_applicable", [], None),
+        # active: the matching candidate A is listed beside C
+        ("entity_validation", "EV-3"): (
+            "passed",
+            ["R6.output.approved_mappings[1].mappings[0].categorical_values[0]"],
+            None,
+        ),
+        # UK: only candidates are shown, so the applied value cannot be told from this node
+        ("entity_validation", "EV-F:FILTER-1"): ("unresolved", [], None),
+    }
+    llm = _llm(_judge(script))
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "pass",
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics=ANSWER_PASSED,
+    )
+    report = await _insights_evaluator(llm, app_config, trace).evaluate([case])
+
+    assert len(llm.calls) == 1  # earlier-run and schema evidence is accepted: no repair call
+    (question,) = report.questions
+    runs = {r.node: r for r in question.runs}
+    assert {node: r.score for node, r in runs.items()} == {
+        "intent_classification": 1.0,
+        "toxicity_detection": 1.0,
+        "context_retrieval": 1.0,
+        "entity_mapper": 1.0,
+        "entity_validation": 1.0,
+        "sql_generation": 1.0,
+        VALIDATOR: 1.0,
+    }
+    validation = runs["entity_validation"]
+    assert validation.coverage is not None and validation.coverage.unresolved == 1
+    assert "1 unresolved, 1 not applicable" in validation.reason
+    mapper = next(c for c in runs["entity_mapper"].checks if c.check == "EM-F:FILTER-3")
+    assert mapper.evidence == "R3.output.selected_tables[0] = gcsinsight.lodging_spend"
+    assert question.root_cause_node is None and question.review_flags == []
+    assert report.verdict_agreement == {VALIDATOR: {"agree_pass": 1}}
+    prompt = llm.calls[0].user
+    assert "A list of candidates (values or options retrieved for a later step" in prompt
+    assert '"categorical_values": ["A", "C"]' in prompt
+
+
+async def test_a_stated_filter_that_is_lost_still_fails(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    lost = "UNITED KINGDOM"
+    trace = _insights_trace(
+        INSIGHTS_QUESTION,
+        tables=INSIGHTS_TABLES,
+        entities=[e for e in INSIGHTS_ENTITIES if e["entity_text"] != lost],
+        candidates={k: v for k, v in INSIGHTS_CANDIDATES.items() if k != lost},
+        sql=INSIGHTS_SQL.replace("l.card_market = 'UNITED KINGDOM' AND ", ""),
+    )
+    script: Script = {
+        # no mapping, table, rule or field carries the card market the user named
+        ("entity_mapper", "EM-F:FILTER-1"): ("failed", ["R4.output.entities"], None),
+        ("entity_validation", "EV-F:FILTER-1"): (
+            "failed",
+            ["R6.output.approved_mappings"],
+            None,
+        ),
+        ("sql_generation", "SG-F:FILTER-1"): ("failed", ["R7.output.sql_query"], "R4"),
+    }
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "fail",
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics={**ANSWER_PASSED, "semantic_correctness": 0.0},
+    )
+    report = await _insights_evaluator(_llm(_judge(script)), app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    runs = {r.node: r for r in question.runs}
+    mapper = runs["entity_mapper"]
+    assert mapper.score == 0 and not mapper.inherited
+    assert mapper.reason.startswith("Score 0: EM-F:FILTER-1 failed (blocking)")
+    assert runs["entity_validation"].score == 0 and runs["sql_generation"].score == 0
+    assert question.answer_failed is True and question.root_cause_node == "entity_mapper"
+    # the validator PASSed SQL the answer evaluation failed on an in-scope metric
+    assert runs[VALIDATOR].score == 0
+    assert report.verdict_agreement == {VALIDATOR: {"false_pass": 1}}
+
+
+async def test_a_year_to_date_mistake_still_fails_sql_generation_and_the_validator(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    utterance = "Show the top 10 card markets for airline spend so far this year."
+    sql = (
+        "SELECT a.card_market, SUM(a.billed_amount) AS airline_spend FROM"
+        " gcsinsight.airline_spend a WHERE a.bill_year = YEAR(CURDATE()) AND a.cg_id IN"
+        " ('DUMMY') GROUP BY a.card_market ORDER BY airline_spend DESC LIMIT 10"
+    )
+    trace = _insights_trace(
+        utterance,
+        tables=["gcsinsight.airline_spend"],
+        entities=[
+            {"entity_text": "airline spend", "entity_type": "metric", "column": "billed_amount"},
+            {"entity_text": "card markets", "entity_type": "dimension", "column": "card_market"},
+            {"entity_text": "so far this year", "entity_type": "temporal", "column": "bill_year"},
+        ],
+        candidates={},
+        sql=sql,
+    )
+    script: Script = {
+        # airline is the table the run selected, not a categorical value to map
+        ("entity_mapper", "EM-F:FILTER-1"): ("passed", ["R3.output.selected_tables[0]"], None),
+        # year = current year instead of the year-to-date billing periods the rule defines
+        ("sql_generation", "SG-F:FILTER-2"): (
+            "failed",
+            ["R7.output.sql_query", "SCHEMA[0].rules[0]"],
+            None,
+        ),
+    }
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "fail",
+        utterance=utterance,
+        filters=(("travel category", "airline"), ("period", "so far this year")),
+        metrics={**ANSWER_PASSED, "semantic_correctness": 0.0},
+    )
+    report = await _insights_evaluator(_llm(_judge(script)), app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    runs = {r.node: r for r in question.runs}
+    assert runs["entity_mapper"].score == 1
+    generation = runs["sql_generation"]
+    assert generation.score == 0
+    assert generation.reason.startswith("Score 0: SG-F:FILTER-2 failed (blocking)")
+    assert "capped by final_answer_metric:semantic_correctness" in generation.reason
+    assert question.root_cause_node == "sql_generation"
+    assert runs[VALIDATOR].score == 0
+    assert report.verdict_agreement == {VALIDATOR: {"false_pass": 1}}
+
+
+@pytest.mark.parametrize(
+    ("rules_adherence", "verdict", "score"),
+    [(0.5, "pass", 0.5), (0.0, "fail", 0.0)],
+    ids=["answer-passed-with-a-medium-issue", "answer-failed-on-rules"],
+)
+async def test_a_display_only_rule_breach_is_minor_unless_the_answer_failed_on_it(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+    rules_adherence: float,
+    verdict: str,
+    score: float,
+) -> None:
+    trace = _insights_trace(
+        INSIGHTS_QUESTION,
+        tables=INSIGHTS_TABLES,
+        entities=INSIGHTS_ENTITIES,
+        candidates=INSIGHTS_CANDIDATES,
+        sql=INSIGHTS_SQL,
+    )
+    script: Script = {
+        # the standard detail columns of the table rule are not shown
+        ("sql_generation", "SG-4D"): (
+            "failed",
+            ["R7.output.sql_query", "SCHEMA[0].rules[1]"],
+            None,
+        ),
+    }
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        verdict,
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics={**ANSWER_PASSED, "rules_adherence": rules_adherence},
+    )
+    report = await _insights_evaluator(_llm(_judge(script)), app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    generation = next(r for r in question.runs if r.node == "sql_generation")
+    assert generation.score == score
+    assert generation.reason.startswith(f"Score {score:g}: SG-4D failed (minor)")
+    assert "capped by final_answer_metric:rules_adherence" in generation.reason
+    if verdict == "pass":
+        assert question.root_cause_node is None and question.review_flags == []

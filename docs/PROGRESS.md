@@ -951,3 +951,15 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   later-run evidence refused), tests, README, DECISIONS.
 - Gate: ruff / format / mypy pass; pytest 920 passed. E2E: 3 calls for 3 questions (was 21).
 - NOT verified: reply quality and latency of one whole-question call on GPT-5.5 via SafeChain.
+
+## Node rubric accuracy (2026-12-01) - user-shared review insight_v2 (D276)
+
+- Files: config/products/generate_sql.nodes.yaml + web/static/node_template.yaml (EM-1, EM-F,
+  EV-3, EV-F, SG-4, new SG-4D, SG-F, SG-R; header), generate_sql.node_api.yaml +
+  node_api_template.yaml (candidate vs final values), nodes/node_eval/judge_prompt.yaml (generic
+  candidate rule), tests/nodes/test_node_eval.py (shipped-rubric tests), README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 926 passed. E2E through the web API: unchanged flow,
+  3 Node Judge calls for 3 questions, prompts ~23-25k characters (were ~22k).
+- NOT verified: how GPT-5.5 decides the new checks on real traces (re-run the same questions
+  and compare entity_mapper / entity_validation / sql_generation pass rates and the failed
+  requirement ids).

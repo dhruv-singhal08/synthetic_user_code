@@ -63,6 +63,12 @@ user: |
   - Compare names as a careful reader: a table written with or without its schema prefix, in
     any case or quoting, or inside a list or a comma-separated text is the same table. A node
     output may be a list, a string holding a list, or a comma-separated string: read its meaning.
+  - A list of candidates (values or options retrieved for a later step to choose from) is not
+    the node's final choice unless its output says so: other candidates beside a matching one
+    are not a defect. When a requirement depends on the final choice and only candidates are
+    shown, decide unresolved.
+  - A requirement's own check text says what counts as passed, failed and not applicable for it
+    (e.g. other ways an item may be represented); follow it.
   - A value ending in "…[... not shown]" was shortened for this prompt: decide unresolved if the
     hidden part could matter.
   - observations: defects you notice that no requirement covers (optional; not scored).

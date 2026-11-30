@@ -848,3 +848,18 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   app.js and app.css are served with Cache-Control: no-cache (no stale script after an update).
   Browser: toggle then lock / guidance / save / reload / off all consistent. Gate: 900 passed.
 
+## Node API connection, node columns, report layout (2026-11-26) - user request (D267)
+
+- Files: models/node_eval.py (NodeApiContract, NodeCatalog.trace_api optional),
+  nodes/node_eval/catalog.py + columns.py (new), web/workspace.py (NodeConnection, connect /
+  disconnect, node_trace_api, node table payload, results_csv_with_nodes), web/server.py
+  (POST / DELETE node-connection, GET node-api-template, results.csv?nodes=true; node evaluation
+  / RCA / Evaluate use the connection), config/products/generate_sql.node_api.yaml (new) +
+  web/static/node_api_template.yaml, generate_sql.nodes.yaml + node_template.yaml (instructions
+  only), index.html / app.js / app.css (Node trace API card, Node details toggle, CSV link,
+  report header rows, node table display), tests (contract URL joining, shipped files, node
+  columns, connection endpoints, CSV with / without nodes), README, DECISIONS.
+- Browser (Playwright + Brave, stub trace API): connect card Connected with the effective URLs;
+  report node table + chips + header buttons; Node details adds columns after the verdict and
+  switches the CSV link to "+ node details"; no console errors.
+

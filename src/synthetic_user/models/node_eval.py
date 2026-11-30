@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
@@ -43,6 +44,58 @@ class TraceApi(StrictModel):
             if url is not None and not url.startswith(("http://", "https://")):
                 raise ValueError(f"{url!r} must be an http(s) URL")
         return self
+
+
+class NodeApiContract(StrictModel):
+    """The node trace API contract, uploaded on the Product connection page (D267) like the
+    product's adapter contract. ``eval_url`` / ``raw_url`` are full URLs or paths starting with
+    "/"; the connection page's URL field (scheme://host[:port][/prefix]) replaces the origin of a
+    full URL and is put in front of a path, as the product URL field wins over the contract."""
+
+    type: Literal["node_trace_api"] = "node_trace_api"
+    eval_url: NonEmptyStr
+    raw_url: NonEmptyStr | None = None
+    headers: dict[NonEmptyStr, str] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=60, gt=0, le=600)
+    ssl_verify: bool = True
+
+    @model_validator(mode="after")
+    def _urls(self) -> NodeApiContract:
+        for url in (self.eval_url, self.raw_url):
+            if url is None:
+                continue
+            if "{session_id}" not in url:
+                raise ValueError(f"{url!r} must contain {{session_id}}")
+            if not url.startswith(("http://", "https://", "/")):
+                raise ValueError(f"{url!r} must be an http(s) URL or a path starting with /")
+        return self
+
+    def resolve(self, base_url: str | None) -> TraceApi:
+        """The effective API: the base URL applied (``ValueError`` when a path has no base)."""
+        base = (base_url or "").strip() or None
+        if base is not None and not base.startswith(("http://", "https://")):
+            raise ValueError(f"node API URL {base!r} must start with http:// or https://")
+        return TraceApi(
+            eval_url=_join(base, self.eval_url),
+            raw_url=_join(base, self.raw_url) if self.raw_url else None,
+            headers=dict(self.headers),
+            timeout_seconds=self.timeout_seconds,
+            ssl_verify=self.ssl_verify,
+        )
+
+
+def _join(base: str | None, url: str) -> str:
+    if base is None:
+        if url.startswith("/"):
+            raise ValueError(f"{url!r} is a path: enter the node API URL (e.g. http://host:8010)")
+        return url
+    origin = urlsplit(base)
+    prefix = origin.path.rstrip("/")
+    if url.startswith("/"):
+        path, _, query = url.partition("?")
+        return urlunsplit((origin.scheme, origin.netloc, prefix + path, query, ""))
+    parts = urlsplit(url)
+    return urlunsplit((origin.scheme, origin.netloc, prefix + parts.path, parts.query, ""))
 
 
 class KnownFact(StrEnum):
@@ -100,7 +153,9 @@ class NodeSpec(StrictModel):
 
 class NodeCatalog(StrictModel):
     product: NonEmptyStr
-    trace_api: TraceApi
+    # The node API is connected on the Product connection page (D267); a trace_api here is only
+    # read when no connection was made (node information saved before D267).
+    trace_api: TraceApi | None = None
     nodes: list[NodeSpec] = Field(min_length=1)
 
     @model_validator(mode="after")

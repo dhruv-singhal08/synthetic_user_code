@@ -54,7 +54,12 @@ from synthetic_user.models.metrics import (
     MetricSelection,
     ResolvedMetricConfig,
 )
-from synthetic_user.models.node_eval import NodeCatalog, NodeEvaluationReport, RcaReport
+from synthetic_user.models.node_eval import (
+    NodeCatalog,
+    NodeEvaluationReport,
+    RcaReport,
+    TraceApi,
+)
 from synthetic_user.models.persona import ComplexityPreference, Persona
 from synthetic_user.models.product import ProductDescription
 from synthetic_user.models.question import QuestionCase, RejectedQuestion
@@ -63,7 +68,8 @@ from synthetic_user.models.run import EvaluationGuidance
 from synthetic_user.models.scenario import RejectedScenario, Scenario
 from synthetic_user.nodes.evaluator.no_sql import NO_SQL_REASON, no_sql_execution, run_expects_sql
 from synthetic_user.nodes.evaluator.trace_tags import attach_trace_links
-from synthetic_user.nodes.node_eval.catalog import parse_node_catalog
+from synthetic_user.nodes.node_eval.catalog import parse_node_api_contract, parse_node_catalog
+from synthetic_user.nodes.node_eval.columns import node_columns, node_rows
 from synthetic_user.pipeline import STRUCTURED_GUIDANCE, RunInputs, Step, steps_from
 from synthetic_user.references.loader import GUIDE_SUFFIXES, parse_reference
 from synthetic_user.storage.json_store import JsonArtifactStore
@@ -83,10 +89,21 @@ YAML_KINDS: dict[str, tuple[type[BaseModel], str]] = {
 INPUT_KINDS = (*YAML_KINDS, REFERENCE, GUIDE, CUSTOM_METRICS)
 RESULTS_CSV = "results.csv"
 NODE_CATALOG = "node_catalog.yaml"  # the run's node information (D266)
+NODE_API_CONTRACT = "node_api_contract.yaml"  # the node trace API contract (D267)
 NODE_EVALUATION = "node_evaluation.json"
 RCA = "rca.json"
 UI_STATE = "ui_state.json"
 CONTRACT_FILE = "product_contract.yaml"
+
+
+class NodeConnection(StrictModel):
+    """The node trace API (D267): the URL field + the uploaded node API contract (kept in
+    node_api_contract.yaml in the run folder; re-read for every node evaluation / RCA)."""
+
+    base_url: str | None = None
+    contract_file: NonEmptyStr
+    eval_url: NonEmptyStr  # effective URLs, shown on the page
+    raw_url: str | None = None
 
 
 class ProductConnection(StrictModel):
@@ -148,6 +165,7 @@ class UiRunState(StrictModel):
     # Node-level evaluation + RCA (D266): off unless the user turns it on and gives the node
     # information (node_catalog.yaml in the run folder).
     node_evaluation: bool = False
+    node_connection: NodeConnection | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -881,6 +899,8 @@ class Workspace:
                 else None
             ),
             "node_catalog_text": self.node_catalog_text(run_id),
+            # Per-question node columns (D267): shown only with the "Node details" toggle.
+            **self._node_table(node_report),
             # Bugs grouped into PM categories at evaluation time (D265); None before D265 or
             # when disabled.
             "issue_summary": (
@@ -912,6 +932,29 @@ class Workspace:
 
     # --- node information (D266) ------------------------------------------------------------
 
+    @staticmethod
+    def _node_table(report: NodeEvaluationReport | None) -> dict[str, Any]:
+        if report is None:
+            return {"node_columns": [], "node_rows": {}}
+        return {
+            "node_columns": [list(c) for c in node_columns(report)],
+            "node_rows": node_rows(report),
+        }
+
+    def results_csv_with_nodes(self, run_id: str) -> str:
+        """results.csv plus the per-question node columns (D267); the stored file is unchanged."""
+        data = self.results(run_id)
+        report = self._read(run_id, NODE_EVALUATION, NodeEvaluationReport)
+        if report is None:
+            raise ConfigError("No node evaluation in this run: run node evaluation first")
+        extra = node_rows(report)
+        keys = [key for key, _ in node_columns(report)]
+        rows = [
+            {**row, **{k: extra.get(row.get("question_id", ""), {}).get(k, "") for k in keys}}
+            for row in data["rows"]
+        ]
+        return to_csv(rows, [*data["columns"], *keys])
+
     def node_catalog_text(self, run_id: str) -> str | None:
         relative = run_artifact(run_id, NODE_CATALOG)
         if not self._store.exists(relative):
@@ -933,6 +976,44 @@ class Workspace:
         updated = state.model_copy(update={"node_evaluation": enabled})
         self.save_state(updated)
         return updated
+
+    def connect_nodes(self, state: UiRunState, base_url: str, upload: Upload) -> UiRunState:
+        """Connect the node trace API: contract validated and resolved with the URL first."""
+        text = upload.content.decode("utf-8-sig")
+        contract = parse_node_api_contract(text)
+        try:
+            api = contract.resolve(base_url)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        self._store.write_text(run_artifact(state.run_id, NODE_API_CONTRACT), text)
+        connection = NodeConnection(
+            base_url=base_url.strip() or None,
+            contract_file=upload.filename,
+            eval_url=api.eval_url,
+            raw_url=api.raw_url,
+        )
+        updated = state.model_copy(update={"node_connection": connection})
+        self.save_state(updated)
+        return updated
+
+    def disconnect_nodes(self, state: UiRunState) -> UiRunState:
+        self._store.delete(run_artifact(state.run_id, NODE_API_CONTRACT))
+        updated = state.model_copy(update={"node_connection": None})
+        self.save_state(updated)
+        return updated
+
+    def node_trace_api(self, state: UiRunState, catalog: NodeCatalog | None) -> TraceApi | None:
+        """The connected node API, else (node information saved before D267) its trace_api."""
+        relative = run_artifact(state.run_id, NODE_API_CONTRACT)
+        if state.node_connection is not None and self._store.exists(relative):
+            contract = parse_node_api_contract(
+                self._store.path_for(relative).read_text(encoding="utf-8")
+            )
+            try:
+                return contract.resolve(state.node_connection.base_url)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+        return catalog.trace_api if catalog is not None else None
 
     def artifact_path(self, run_id: str, name: str) -> Path:
         relative = run_artifact(run_id, name)

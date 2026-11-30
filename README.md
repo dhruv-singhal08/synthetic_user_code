@@ -460,15 +460,19 @@ variable. Example: `config/products/generate_sql.adapter.yaml`.
 For a multi-step product (e.g. the Insights NL2SQL agent), scores each internal node and explains
 failed questions. Off by default; it never changes the answer evaluation, its scores or its files.
 
-1. **Turn it on** under Evaluation > Node-level evaluation and give the **node information** (YAML).
-   For the Insights NL2SQL agent upload `config/products/generate_sql.nodes.yaml` (next to its
-   product adapter `generate_sql.adapter.yaml`; its comments document the API contract and every
-   check). "Insert the example" and `/api/node-template` serve the same file:
-   - `trace_api.eval_url`: the product's node trace per session (`{session_id}`), evaluation
+1. **Turn it on** under Evaluation > Node-level evaluation and give the **node instructions**
+   (YAML). For the Insights NL2SQL agent upload `config/products/generate_sql.nodes.yaml`
+   ("Insert the example" / `/api/node-template` serve the same file).
+   **Connect the node trace API** on the Product connection page (the "Node trace API" card
+   appears when the toggle is on), like the product: URL (e.g. `http://127.0.0.1:8010`) + node API
+   contract `config/products/generate_sql.node_api.yaml` (no file = that example; its comments
+   document the API contract). The contract's paths are joined to the URL (D267):
+   - `eval_url`: the product's node trace per session (`{session_id}`), evaluation
      contract v1.0: `turns`, `final`, `retrieved_schemas`, `node_runs[]` with `seq`, `node`,
      `run`, `turn`, `status`, `error`, `input`, `output` (unknown fields are ignored);
-   - `trace_api.raw_url`: the full raw session log (RCA only);
-   - `nodes`: per node its code checks (`allowed_values`, `expectations` on known facts,
+   - `raw_url`: the full raw session log (RCA only).
+
+   The node instructions hold `nodes`: per node its code checks (`allowed_values`, `expectations` on known facts,
      `catalog_tables` / `catalog_columns`, `covers_cheat_sheet_tables`, `final_answer_metrics`,
      `verdict_agreement`) and the `rubric` the Node Judge applies, written from the node's prompt.
 2. **Node accuracy** runs after the Evaluate step (or "Run node evaluation"): per question the
@@ -481,6 +485,10 @@ failed questions. Off by default; it never changes the answer evaluation, its sc
    question from its raw log (repeated long text de-duplicated, then bounded with a cut note):
    causal chain from the node where it began, each step with an exact log quote, owner
    (product / test_question / evaluator / infrastructure) and a fix. Stored in `rca.json`.
+
+Results table: the **Node details** toggle (shown once node evaluation ran) adds per question
+`node_trace`, `first_failing_node` and per node its score and, below 1, the reason (worst run);
+with it on, the results.csv download carries the same columns (`?nodes=true`); off = unchanged.
 
 A missing trace / raw log or a failed LLM call is recorded per question, never fatal. A new
 evaluation deletes both files. Tunables: `evaluation.node_evaluation` (`max_node_chars`,

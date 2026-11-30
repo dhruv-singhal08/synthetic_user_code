@@ -611,3 +611,20 @@ select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3p
 #nodes-table .link-btn { text-align: left; padding: 0; }
 .stepper-extra-label { margin: 14px 0 8px; }
 .stepper-extra .step:not(:last-child)::after { background: var(--line); }
+/* --- report: node accuracy + RCA (D266 / D267) --- */
+.report-block { display: flex; flex-direction: column; gap: 12px; }
+.report-block .section-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.report-block .section-row .section-title { margin: 0; }
+.report-block .issues-sub { margin: 0; }
+.report-block .issues-sub:empty, .node-starts:empty { display: none; }
+.node-starts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: var(--muted); }
+.node-starts .chip { padding: 3px 10px; border-radius: 999px; background: var(--fail-bg); color: var(--fail); font-weight: 600; }
+.node-rate { display: flex; align-items: center; gap: 8px; min-width: 110px; }
+.node-rate .meter { flex: 1; height: 6px; }
+.node-rate b { min-width: 38px; text-align: right; }
+#nodes-table td.reason { max-width: 340px; color: var(--ink-2); font-size: 12.5px; }
+#nodes-table td.num, #nodes-table th.num { text-align: right; }
+#nodes-table tr.first-fail td:first-child { box-shadow: inset 3px 0 0 var(--fail); }
+#nodes-table th { white-space: nowrap; }
+#nodes-table td:first-child { min-width: 220px; max-width: 420px; }
+.node-reason { margin-top: 4px; font-size: 12px; color: var(--fail); }

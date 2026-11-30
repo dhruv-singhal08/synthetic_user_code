@@ -50,7 +50,7 @@ from synthetic_user.llm.tracing import TracingLLMClient
 from synthetic_user.metrics.catalog import builtin_definitions, category_labels
 from synthetic_user.models.execution import ContextSourceMode
 from synthetic_user.models.metrics import EvidenceKind
-from synthetic_user.models.node_eval import NodeCatalog
+from synthetic_user.models.node_eval import NodeCatalog, TraceApi
 from synthetic_user.models.persona import ComplexityPreference
 from synthetic_user.models.question import MAX_DELIVERABLES, QuestionComplexity
 from synthetic_user.models.reference import (
@@ -76,6 +76,7 @@ from synthetic_user.web.workspace import (
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
+NODE_API_TEMPLATE = STATIC_DIR / "node_api_template.yaml"
 CONTRACT_TEMPLATE = STATIC_DIR / "product_contract_template.yaml"
 # UI steps run in order (D115); scenarios runs the reference check itself.
 _PREREQUISITE = {
@@ -261,6 +262,15 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="product_description.yaml"'},
         )
 
+    @app.get("/api/node-api-template", response_class=PlainTextResponse)
+    async def node_api_template() -> PlainTextResponse:
+        """The node trace API contract of the Insights NL2SQL agent (D267)."""
+        return PlainTextResponse(
+            NODE_API_TEMPLATE.read_text(encoding="utf-8"),
+            media_type="application/x-yaml",
+            headers={"Content-Disposition": 'attachment; filename="node_api_contract.yaml"'},
+        )
+
     @app.get("/api/node-template", response_class=PlainTextResponse)
     async def node_template() -> PlainTextResponse:
         """A filled example of the node information (Insights NL2SQL agent, D266)."""
@@ -417,11 +427,42 @@ def create_app(
             logger=get_run_logger("synthetic_user.web", run_id),
         )
 
-    def node_catalog_for(run_id: str, state: Any) -> NodeCatalog:
+    def node_setup(run_id: str, state: Any) -> tuple[NodeCatalog, TraceApi]:
+        """The run's node information and its connected node API (or the reason it cannot run)."""
         catalog = workspace.node_catalog(run_id)
         if not state.node_evaluation or catalog is None:
             raise ConfigError("Turn on node-level evaluation and save the node information first")
-        return catalog
+        api = workspace.node_trace_api(state, catalog)
+        if api is None:
+            raise ConfigError(
+                "Connect the node trace API on the Product connection page (URL + contract)"
+            )
+        return catalog, api
+
+    @app.post("/api/runs/{run_id}/node-connection")
+    async def connect_node_api(
+        run_id: str,
+        url: Annotated[str, Form()] = "",
+        contract: Annotated[UploadFile | None, File()] = None,
+    ) -> dict[str, Any]:
+        """The node trace API (D267): URL + node API contract (the example when none is given)."""
+        if len(url) > settings.web.max_product_url_chars:
+            raise ConfigError(
+                f"Node API URL is longer than {settings.web.max_product_url_chars:,} characters"
+            )
+        state = workspace.state(check_run_id(run_id))
+        upload = (
+            Upload(contract.filename or "node_api_contract.yaml", await contract.read())
+            if contract
+            else Upload("node_api_template.yaml", NODE_API_TEMPLATE.read_bytes())
+        )
+        state = workspace.connect_nodes(state, url, upload)
+        return {"state": state.model_dump(mode="json")}
+
+    @app.delete("/api/runs/{run_id}/node-connection")
+    async def disconnect_node_api(run_id: str) -> dict[str, Any]:
+        state = workspace.disconnect_nodes(workspace.state(check_run_id(run_id)))
+        return {"state": state.model_dump(mode="json")}
 
     @app.post("/api/runs/{run_id}/nodes")
     async def save_node_settings(
@@ -440,12 +481,9 @@ def create_app(
     async def run_node_evaluation(run_id: str) -> dict[str, Any]:
         """(Re-)run node-level evaluation of an evaluated run; answer results are unchanged."""
         state = workspace.state(check_run_id(run_id))
-        catalog = node_catalog_for(run_id, state)
+        catalog, api = node_setup(run_id, state)
         report = await node_pipeline(run_id, state).evaluate_nodes(
-            run_id,
-            workspace.load_inputs(run_id),
-            catalog,
-            NodeTraceClient(catalog.trace_api, transport),
+            run_id, workspace.load_inputs(run_id), catalog, NodeTraceClient(api, transport)
         )
         return {
             "state": state.model_dump(mode="json"),
@@ -457,11 +495,11 @@ def create_app(
     async def run_rca(run_id: str) -> dict[str, Any]:
         """Root-cause analysis of the run's failed questions from their raw session logs."""
         state = workspace.state(check_run_id(run_id))
-        catalog = node_catalog_for(run_id, state)
-        if catalog.trace_api.raw_url is None:
-            raise ConfigError("The node information has no trace_api.raw_url (raw session log)")
+        catalog, api = node_setup(run_id, state)
+        if api.raw_url is None:
+            raise ConfigError("The node API contract has no raw_url (raw session log)")
         report = await node_pipeline(run_id, state).analyse_failures(
-            run_id, catalog, NodeTraceClient(catalog.trace_api, transport)
+            run_id, catalog, NodeTraceClient(api, transport)
         )
         return {
             "state": state.model_dump(mode="json"),
@@ -664,10 +702,14 @@ def create_app(
             node_catalog = workspace.node_catalog(run_id) if state.node_evaluation else None
             if node_catalog is not None:  # optional (D266): only when the run turned it on
                 workspace.mark_done(state, step)  # the answer evaluation is complete already
-                node_report = await pipeline.evaluate_nodes(
-                    run_id, inputs, node_catalog, NodeTraceClient(node_catalog.trace_api, transport)
-                )
-                detail["node_evaluation_questions"] = len(node_report.questions)
+                node_api = workspace.node_trace_api(state, node_catalog)
+                if node_api is None:
+                    detail["node_evaluation_skipped"] = "node trace API not connected"
+                else:
+                    node_report = await pipeline.evaluate_nodes(
+                        run_id, inputs, node_catalog, NodeTraceClient(node_api, transport)
+                    )
+                    detail["node_evaluation_questions"] = len(node_report.questions)
 
         state = workspace.mark_done(state, step)
         return {
@@ -705,8 +747,18 @@ def create_app(
 
     # --- downloads -----------------------------------------------------------------------
 
-    @app.get("/api/runs/{run_id}/results.csv")
-    async def results_csv(run_id: str) -> FileResponse:
+    @app.get("/api/runs/{run_id}/results.csv", response_model=None)
+    async def results_csv(run_id: str, nodes: bool = False) -> FileResponse | PlainTextResponse:
+        """results.csv as stored; ``nodes=true`` (the Node details toggle) adds the per-question
+        node columns to the download only (D267)."""
+        if nodes:
+            return PlainTextResponse(
+                workspace.results_csv_with_nodes(check_run_id(run_id)),
+                media_type="text/csv",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{run_id}_results_nodes.csv"'
+                },
+            )
         path = workspace.artifact_path(check_run_id(run_id), RESULTS_CSV)
         return FileResponse(path, media_type="text/csv", filename=f"{run_id}_results.csv")
 

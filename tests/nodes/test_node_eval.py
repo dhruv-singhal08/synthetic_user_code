@@ -18,12 +18,13 @@ from synthetic_user.core.exceptions import LLMProviderError
 from synthetic_user.llm.fake import FakeLLMClient
 from synthetic_user.models.evaluation import EvaluationResult
 from synthetic_user.models.execution import ExecutionRecord
-from synthetic_user.models.node_eval import NodeCatalog, NodeTrace, TraceStatus
+from synthetic_user.models.node_eval import NodeApiContract, NodeCatalog, NodeTrace, TraceStatus
 from synthetic_user.models.question import QuestionCase
 from synthetic_user.models.reference import Reference, ReferencePack
 from synthetic_user.models.scenario import Scenario
-from synthetic_user.nodes.node_eval.catalog import parse_node_catalog
+from synthetic_user.nodes.node_eval.catalog import parse_node_api_contract, parse_node_catalog
 from synthetic_user.nodes.node_eval.checks import values_at
+from synthetic_user.nodes.node_eval.columns import node_columns, node_rows
 from synthetic_user.nodes.node_eval.evaluator import NodeCase, NodeEvaluator
 from synthetic_user.nodes.rca.analyst import RcaCase, RootCauseAnalyst, needs_rca
 from synthetic_user.nodes.rca.condense import condense
@@ -244,12 +245,32 @@ def test_values_at_paths() -> None:
     assert values_at(doc, "output.x") == [] and values_at(doc, "output.missing.y") == []
 
 
-def test_the_shipped_node_information_is_valid_and_the_ui_example_matches_it() -> None:
-    shipped = (REPO_ROOT / "config" / "products" / "generate_sql.nodes.yaml").read_text("utf-8")
+def test_the_shipped_node_files_are_valid_and_the_ui_examples_match_them() -> None:
+    products = REPO_ROOT / "config" / "products"
+    shipped = (products / "generate_sql.nodes.yaml").read_text("utf-8")
     catalog = parse_node_catalog(shipped)
-    assert len(catalog.nodes) == 7 and catalog.trace_api.raw_url
-    # the UI's "Insert the example" / download serves exactly the file next to the adapter
+    assert len(catalog.nodes) == 7 and catalog.trace_api is None  # the API is connected apart
+    contract_text = (products / "generate_sql.node_api.yaml").read_text("utf-8")
+    api = parse_node_api_contract(contract_text).resolve("http://127.0.0.1:8010")
+    assert api.eval_url.startswith("http://127.0.0.1:8010/sessions/{session_id}/eval?")
+    assert api.raw_url and "view=raw" in api.raw_url
+    # the UI's examples / downloads serve exactly the files next to the product adapter
     assert (STATIC_DIR / "node_template.yaml").read_text(encoding="utf-8") == shipped
+    assert (STATIC_DIR / "node_api_template.yaml").read_text(encoding="utf-8") == contract_text
+
+
+def test_node_api_contract_url_field_wins() -> None:
+    relative = NodeApiContract(eval_url="/s/{session_id}/eval?x=1")
+    assert (
+        relative.resolve("https://h:9/api/").eval_url == "https://h:9/api/s/{session_id}/eval?x=1"
+    )
+    with pytest.raises(ValueError, match="enter the node API URL"):
+        relative.resolve("")
+    absolute = NodeApiContract(eval_url="http://old:1/s/{session_id}")
+    assert absolute.resolve(None).eval_url == "http://old:1/s/{session_id}"
+    assert absolute.resolve("http://new:2").eval_url == "http://new:2/s/{session_id}"
+    with pytest.raises(ValueError, match="session_id"):
+        NodeApiContract(eval_url="/no-session")
 
 
 async def test_node_scores_attribution_and_kpis(
@@ -287,6 +308,21 @@ async def test_node_scores_attribution_and_kpis(
     assert (kpi["entity_mapper"].inherited, kpi["entity_mapper"].failed_own) == (1, 0)
     assert kpi["entity_validation"].questions_not_run == 1
     assert len(llm.calls) == 1  # one Node Judge call per question
+    # per-question node columns (table "Node details" + results.csv with node details)
+    keys = [key for key, _ in node_columns(report)]
+    assert keys[:2] == ["node_trace", "first_failing_node"] and "node_sql_validator_score" in keys
+    row = node_rows(report)["Q_001"]
+    assert row["first_failing_node"] == "context_retrieval"
+    assert (
+        row["node_intent_classification_score"],
+        "node_intent_classification_reason" in row,
+    ) == (
+        "1",
+        False,  # no reason when the node passed
+    )
+    assert row["node_entity_mapper_score"] == "0"
+    assert row["node_entity_mapper_reason"].endswith("[inherited: its input was already wrong]")
+    assert row["node_entity_validation_score"] == "not run"
 
 
 async def test_judge_retries_on_invented_evidence_and_missing_runs(

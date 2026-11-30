@@ -288,7 +288,7 @@
           <div>
             <label class="label" for="node-file">Or upload a file</label>
             <input id="node-file" type="file" accept=".yaml,.yml,.json">
-            <p class="help">What to give: one YAML file with <b>product</b>, <b>trace_api</b> (<code>eval_url</code> = the node trace per session, <code>raw_url</code> = the raw log for RCA, both with <code>{session_id}</code>) and <b>nodes</b> (per node: id as in the trace, purpose, code checks, rubric). For the Insights NL2SQL agent upload <code>config/products/generate_sql.nodes.yaml</code> (next to its product adapter), or:</p>
+            <p class="help">What to give here: the <b>instructions for judging each node</b>, one YAML file with <b>product</b> and <b>nodes</b> (per node: id exactly as in the trace, purpose, code checks, rubric written from the node's prompt). For the Insights NL2SQL agent upload <code>config/products/generate_sql.nodes.yaml</code>. The node API itself is connected on the <b>Product connection</b> page (URL + <code>generate_sql.node_api.yaml</code>).</p>
             <p class="help"><a href="#" id="node-example">Insert the example</a> (that same file, 7 nodes) · <a href="/api/node-template">download it</a></p>
             <p class="help" id="node-status">Node-level evaluation is off.</p>
             <button type="button" class="btn btn-sm" id="save-nodes">Save</button>
@@ -374,6 +374,34 @@
             <span id="adapter-note" class="hint"></span>
           </div>
           <div id="contract"></div>
+        </div>
+      </article>
+
+      <article class="card hidden" id="node-conn-card">
+        <div class="card-head"><div><h2>Node trace API <span class="opt">node-level evaluation</span></h2><p class="card-sub">Where the product's internal node steps are read for node accuracy and root-cause analysis · called only after the Evaluate step, never while questions are sent</p></div>
+          <span id="node-conn-pill" class="pill pill-neutral">Not connected</span></div>
+        <div class="card-body">
+          <div class="conn-grid">
+            <div>
+              <label class="label" for="node-api-url">Node API URL</label>
+              <input id="node-api-url" type="url" placeholder="http://127.0.0.1:8010" autocomplete="off">
+              <p class="help">The contract's paths (with {session_id}) are joined to this address; it wins over a full URL in the contract.</p>
+            </div>
+            <div>
+              <span class="label">Node API contract</span>
+              <label class="drop drop-compact" data-node-contract-drop>
+                <input type="file" accept=".yaml,.yml,.json" hidden>
+                <span><b>Upload node API contract</b> or drop it here</span>
+                <small id="node-contract-file">No file: the example contract (Insights NL2SQL agent) is used</small>
+              </label>
+              <a class="link" href="/api/node-api-template" download><svg class="ic"><use href="#i-download"/></svg>Download the example node API contract</a>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button id="node-connect" class="btn btn-primary" type="button" disabled>Connect</button>
+            <button id="node-disconnect" class="btn" type="button" disabled>Disconnect</button>
+            <span id="node-conn-note" class="hint"></span>
+          </div>
         </div>
       </article>
     </section>
@@ -493,14 +521,21 @@
         <div id="bugs"></div>
       </div>
 
-      <div id="nodes-block" class="hidden">
-        <h2 class="section-title">Node accuracy <span class="section-note">Each internal node judged on its own input · separate from the answer accuracy above</span></h2>
+      <div id="nodes-block" class="report-block hidden">
+        <div class="section-row">
+          <h2 class="section-title">Node accuracy <span class="section-note">Each internal node judged on its own input · separate from the answer accuracy above</span></h2>
+          <button type="button" class="btn btn-sm" id="report-run-nodes">Re-run node evaluation</button>
+        </div>
         <p class="issues-sub" id="nodes-sub"></p>
+        <div class="node-starts" id="node-starts"></div>
         <div class="card"><div class="table-wrap flat"><table class="table" id="nodes-table"><thead></thead><tbody></tbody></table></div></div>
       </div>
 
-      <div id="rca-block" class="hidden">
-        <h2 class="section-title">Root-cause analysis <span class="section-note">Failed questions traced through the raw session log · on demand</span></h2>
+      <div id="rca-block" class="report-block hidden">
+        <div class="section-row">
+          <h2 class="section-title">Root-cause analysis <span class="section-note">Failed questions traced through the raw session log · on demand</span></h2>
+          <button type="button" class="btn btn-sm btn-primary" id="run-rca">Run RCA on failed questions</button>
+        </div>
         <p class="issues-sub" id="rca-sub"></p>
         <div id="rca" class="issues"></div>
       </div>
@@ -532,6 +567,7 @@
           <div class="search"><svg class="ic"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search questions, scenarios, findings" aria-label="Search results"></div>
           <div id="issue-filter" class="filter-chip hidden"></div>
           <div class="spacer"></div>
+          <label class="toggle small hidden" id="node-details-toggle" title="Per-question node scores and reasons; also added to the results.csv download"><input type="checkbox" id="node-details"><span>Node details</span></label>
           <label class="toggle small"><input type="checkbox" id="all-columns"><span>All relevant details</span></label>
         </div>
         <div class="table-wrap"><table class="table results" id="results-table"><thead></thead><tbody></tbody></table></div>

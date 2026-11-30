@@ -1,0 +1,35 @@
+# Node trace API contract for the Insights NL2SQL agent ("nlsql agent") - D267.
+# Like the product adapter contract (generate_sql.adapter.yaml), it is uploaded on the Product
+# connection page, in the "Node trace API" card that appears when node-level evaluation is on:
+#   URL field: the API's address, e.g. http://127.0.0.1:8010 (it wins over the URLs below:
+#              their paths are joined to it, as the product URL field wins over options.url)
+#   Contract:  this file (or "Use the example contract", which is this same content)
+# It is called only after the answers are evaluated (node evaluation, RCA), never during Execute.
+#
+# THE SESSION APIs (plain GET, no auth for now; {session_id} = the session_id the
+#   adapter sent with the question, recorded on every execution)
+#   eval_url -> evaluation contract v1.0 (JSON):
+#     {"contract_version": "1.0", "session_id": "...", "status": "complete",
+#      "current_date": "YYYY-MM-DD",
+#      "turns": [{"turn": 1, "kind": "question" | "clarification_reply", "text": "..."}],
+#      "final": {"response_type": "sql" | "clarification" | "unsupported" | ..., "response": "...",
+#                "turn": 2},
+#      "retrieved_schemas": [{"schema_attempt": 1, "tables": [{"name": "gcsinsight.cf_...",
+#                             "columns": [{"name": ..., "type": ...}], "rules": [...],
+#                             "calculated_fields": [...]}], "fewshot_queries": [...]}],
+#      "node_runs": [{"seq": 1, "node": "intent_classification", "run": 1, "turn": 1,
+#                     "status": "success" | "error", "error": null, "duration_ms": 4750,
+#                     "input": {...node's own inputs}, "output": {...node's own outputs}}]}
+#     status other than "complete" (or HTTP != 200) = trace unavailable for that question
+#     (recorded, never fatal). Unknown fields are ignored.
+#   raw_url -> the full raw session log (any JSON or text); used only by RCA. Repeated long
+#     texts (schema DDL, rules) are de-duplicated before the RCA call
+#     (evaluation.node_evaluation.max_raw_log_chars in the app config bounds the rest).
+#
+#
+type: node_trace_api
+eval_url: "/sessions/{session_id}/eval?include_schemas=true&include_trace=false"
+raw_url: "/sessions/{session_id}?view=raw&max_chars=0&include_input_state=false"
+timeout_seconds: 60            # per call
+ssl_verify: true               # false only for a test server with a self-signed certificate
+headers: {}                    # e.g. {Authorization: "Bearer ..."} when the API needs auth later

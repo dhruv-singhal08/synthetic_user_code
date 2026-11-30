@@ -960,3 +960,57 @@ def test_node_information_file_upload(client: TestClient) -> None:
     ).json()
     assert body["state"]["node_evaluation"] is True
     assert body["node_catalog_text"] == shipped.decode("utf-8")
+
+
+NODE_INSTRUCTIONS = """
+product: sample
+nodes:
+  - id: sql_generation
+    name: SQL generation
+    purpose: writes SQL
+"""
+
+
+def test_node_api_is_connected_like_the_product_and_node_columns_are_opt_in(
+    client: TestClient,
+) -> None:
+    run_id = _run(client)
+    client.post(f"/api/runs/{run_id}/contract", json={"url": "https://nl2sql.example.com"})
+    _steps(client, run_id, "reference", "scenarios", "questions", "execute", "evaluate")
+    on = client.post(
+        f"/api/runs/{run_id}/nodes", data={"enabled": "true", "node_text": NODE_INSTRUCTIONS}
+    )
+    assert on.status_code == 200
+    # instructions alone are not enough: the node API must be connected
+    refused = client.post(f"/api/runs/{run_id}/node-evaluation")
+    assert refused.status_code == 400 and "Product connection" in refused.text
+    # the example contract has paths: the URL field is required
+    assert client.post(f"/api/runs/{run_id}/node-connection", data={"url": ""}).status_code == 400
+    connected = client.post(
+        f"/api/runs/{run_id}/node-connection", data={"url": "http://127.0.0.1:9"}
+    ).json()["state"]["node_connection"]
+    assert connected["eval_url"].startswith("http://127.0.0.1:9/sessions/{session_id}/eval")
+    custom = b'eval_url: "http://x:1/t/{session_id}"\n'
+    state = client.post(
+        f"/api/runs/{run_id}/node-connection",
+        data={"url": "http://127.0.0.1:9"},
+        files={"contract": ("api.yaml", custom)},
+    ).json()["state"]
+    assert state["node_connection"]["eval_url"] == "http://127.0.0.1:9/t/{session_id}"
+    assert state["node_connection"]["raw_url"] is None
+
+    body = client.post(f"/api/runs/{run_id}/node-evaluation").json()
+    assert [k for k, _ in body["node_columns"]][:2] == ["node_trace", "first_failing_node"]
+    assert all(r["node_trace"].startswith("unavailable") for r in body["node_rows"].values())
+    # no raw_url in this contract: RCA explains itself
+    assert "raw_url" in client.post(f"/api/runs/{run_id}/rca").text
+    # results.csv is unchanged by default; node columns only with nodes=true
+    plain = client.get(f"/api/runs/{run_id}/results.csv").text
+    with_nodes = client.get(f"/api/runs/{run_id}/results.csv?nodes=true").text
+    assert "node_trace" not in plain.splitlines()[0]
+    assert with_nodes.splitlines()[0].startswith(plain.splitlines()[0])
+    assert with_nodes.splitlines()[0].endswith("node_sql_generation_reason")
+    assert len(with_nodes.splitlines()) == len(plain.splitlines())
+    gone = client.delete(f"/api/runs/{run_id}/node-connection").json()["state"]
+    assert gone["node_connection"] is None
+    assert client.get("/api/node-api-template").status_code == 200

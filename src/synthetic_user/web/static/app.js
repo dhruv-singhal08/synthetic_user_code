@@ -19,6 +19,7 @@ const state = {
   questionComplexity: "", selectedMetrics: new Set(), contextSource: "response_field", removeSavedWorkbook: false,
   runId: null, run: null, rows: [], scenarios: [], packs: [], evaluations: [], executions: [], kpis: null, issues: null,
   questions: [], metricConfig: null, metricIds: [], nodeReport: null, rca: null, nodeCatalogText: null,
+  nodeColumns: [], nodeRows: {}, nodeDetails: false, nodeContractFile: null,
   filter: "all", filterIds: null, filterLabel: "", search: "", allColumns: false, breakdownBy: "by_task_type", busy: false,
   contractSource: "upload", contractFile: null, recent: [],
 };
@@ -438,6 +439,54 @@ async function reevaluate() {
 
 // --- node-level evaluation + RCA (D266) -------------------------------------------------------
 function nodeOn() { return Boolean(state.run && state.run.node_evaluation); }
+function nodeConnection() { return state.run ? state.run.node_connection || null : null; }
+function nodeReady() { return nodeOn() && Boolean(state.nodeCatalogText) && Boolean(nodeConnection()); }
+
+// --- node trace API connection (Product connection page, D267) ---
+function setNodeContractFile(file) {
+  state.nodeContractFile = file || null;
+  $("#node-contract-file").textContent = file ? `Selected: ${file.name}` : "No file: the example contract (Insights NL2SQL agent) is used";
+  $("[data-node-contract-drop]").classList.toggle("chosen", Boolean(file));
+  renderNodeConnection();
+}
+
+function renderNodeConnection() {
+  const conn = nodeConnection();
+  const wanted = nodeOn() || $("#node-enabled").checked || Boolean(conn);
+  $("#node-conn-card").classList.toggle("hidden", !wanted);
+  const synced = `${state.runId}|${conn ? conn.base_url || "" : ""}`;
+  if (state.nodeConnSynced !== synced) { state.nodeConnSynced = synced; $("#node-api-url").value = conn ? conn.base_url || "" : ""; }
+  const pill = $("#node-conn-pill");
+  pill.textContent = conn ? "Connected" : "Not connected";
+  pill.className = `pill ${conn ? "pill-pass" : "pill-neutral"}`;
+  const url = $("#node-api-url").value.trim();
+  $("#node-connect").disabled = !state.runId || state.busy || !(url || state.nodeContractFile);
+  $("#node-disconnect").disabled = !state.runId || state.busy || !conn;
+  $("#node-conn-note").textContent = !state.runId ? "Start the run first."
+    : conn ? `Node trace: ${conn.eval_url}${conn.raw_url ? ` · raw log: ${conn.raw_url}` : " · no raw log (RCA unavailable)"} · contract ${conn.contract_file}`
+      : "Enter the node API URL (e.g. http://127.0.0.1:8010), optionally upload its contract, then Connect.";
+}
+
+async function connectNodes() {
+  await withBusy("Connecting the node API", async () => {
+    const form = new FormData();
+    form.append("url", $("#node-api-url").value.trim());
+    if (state.nodeContractFile) form.append("contract", state.nodeContractFile);
+    const body = await api(`/api/runs/${encodeURIComponent(state.runId)}/node-connection`, { method: "POST", body: form });
+    state.run = body.state;
+    setNodeContractFile(null);
+    log(`Node trace API connected: ${state.run.node_connection.eval_url}`);
+    toast("Node trace API connected");
+  });
+}
+
+async function disconnectNodes() {
+  await withBusy("Disconnecting the node API", async () => {
+    const body = await api(`/api/runs/${encodeURIComponent(state.runId)}/node-connection`, { method: "DELETE" });
+    state.run = body.state;
+    toast("Node trace API disconnected");
+  });
+}
 
 // Refill the toggle / text only when the SAVED node settings changed (or another run opened):
 // any other save on the page (guidance, lock, ...) must not undo an unsaved toggle or wipe text.
@@ -456,13 +505,14 @@ function renderNodeSettings() {
   $("#node-body").classList.toggle("hidden", !on);
   const given = $("#node-text").value.trim() || $("#node-file").files.length;
   $("#save-nodes").disabled = !state.runId || state.busy || !given;
-  const canRun = nodeOn() && Boolean(state.nodeCatalogText) && done().has("evaluate");
+  const canRun = nodeReady() && done().has("evaluate");
   $("#run-nodes").classList.toggle("hidden", !canRun);
   $("#run-nodes").disabled = state.busy;
   const r = state.nodeReport;
   $("#node-status").textContent = !state.runId ? "Start the run first; node information is saved per run."
     : on && !nodeOn() ? "Not saved yet: upload or paste the node information, then press Save to turn it on."
     : !nodeOn() ? (state.nodeCatalogText ? "Off · node information saved (kept for later)." : "Off.")
+      : !nodeConnection() ? "On · now connect the node trace API on the Product connection page (URL + contract)."
       : r ? `On · last node evaluation ${new Date(r.created_at).toLocaleString()} · ${r.questions.length} question(s)`
         : done().has("evaluate") ? "On · press Run node evaluation (the next Evaluate step also runs it)." : "On · runs automatically after the Evaluate step.";
 }
@@ -486,6 +536,7 @@ async function saveNodes(enabled) {
 
 function toggleNodes() {
   renderNodeSettings();
+  renderNodeConnection();
   // Turning it off is saved at once (the node information is kept); on needs the information.
   if (!$("#node-enabled").checked && nodeOn() && state.runId) saveNodes(false);
 }
@@ -501,7 +552,7 @@ async function runNodeEvaluation({ stay = false } = {}) {
 // Run page cards 5 and 6 (optional): frozen, with the reason, until they can run.
 function updateExtraSteps() {
   const evaluated = done().has("evaluate");
-  const configured = nodeOn() && Boolean(state.nodeCatalogText);
+  const configured = nodeReady();
   const r = state.nodeReport;
   const traced = r ? r.questions.filter((q) => q.trace_status === "ok").length : 0;
   const rca = state.rca;
@@ -519,9 +570,10 @@ function updateExtraSteps() {
     btn.classList.toggle("btn-primary", ready && !result);
     node.classList.toggle("done", Boolean(result));
     node.classList.toggle("ready", ready && !result);
-    const why = !configured ? "Turn on Node-level evaluation in the Evaluation tab and save the node information."
+    const why = !(nodeOn() && state.nodeCatalogText) ? "Turn on Node-level evaluation in the Evaluation tab and save the node information."
+      : !nodeConnection() ? "Connect the node trace API on the Product connection page."
       : !evaluated ? "Available after the Evaluate step." : "";
-    const status = !configured ? ["Off"] : result ? [icon("check"), "Done"] : [ready ? "Ready" : "Pending"];
+    const status = !(nodeOn() && state.nodeCatalogText) ? ["Off"] : result ? [icon("check"), "Done"] : [ready ? "Ready" : "Pending"];
     $(".step-status", node).replaceChildren(...status);
     $(".step-result", node).textContent = result && !configured ? `${summary} · turn it on again to re-run` : result ? summary : why;
     $(".step-dot", node).textContent = result ? "" : key === "nodes" ? "5" : "6";
@@ -541,42 +593,69 @@ function scoreText(value) { return value == null ? "—" : pct(value); }
 function renderNodes() {
   const r = state.nodeReport;
   $("#nodes-block").classList.toggle("hidden", !(state.kpis && (r || nodeOn())));
+  $("#report-run-nodes").classList.toggle("hidden", !(nodeReady() && done().has("evaluate")));
+  $("#report-run-nodes").disabled = state.busy;
+  $("#report-run-nodes").textContent = r ? "Re-run node evaluation" : "Run node evaluation";
   if (!r) {
-    $("#nodes-sub").replaceChildren(el("span", { text: nodeOn() ? "Not run yet: press Run node evaluation in the Evaluation tab." : "" }));
+    $("#nodes-sub").replaceChildren(el("span", { text: !nodeOn() ? "" : !nodeConnection() ? "Connect the node trace API on the Product connection page, then run node evaluation." : "Not run yet." }));
+    $("#node-starts").replaceChildren();
     $("#nodes-table thead").replaceChildren(); $("#nodes-table tbody").replaceChildren();
     return;
   }
-  const traced = r.questions.filter((q) => q.trace_status === "ok").length;
-  const missing = r.questions.length - traced;
-  const agreement = Object.entries(r.verdict_agreement || {}).map(([node, c]) =>
-    `${node}: agrees ${(c.agree_pass || 0) + (c.agree_fail || 0)} · false pass ${c.false_pass || 0} · false fail ${c.false_fail || 0}`);
+  const traced = r.questions.filter((q) => q.trace_status === "ok");
+  const missing = r.questions.length - traced.length;
+  const agreement = Object.entries(r.verdict_agreement || {}).map(([node, c]) => {
+    const name = (r.nodes.find((n) => n.node === node) || { name: node }).name;
+    return `${name} vs answer evaluation: agrees ${(c.agree_pass || 0) + (c.agree_fail || 0)} · false pass ${c.false_pass || 0} · false fail ${c.false_fail || 0}`;
+  });
   $("#nodes-sub").replaceChildren(...[
-    el("b", { text: `${traced} of ${plural(r.questions.length, "question")} traced` }),
-    missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace` }) : null,
-    ...agreement.map((t) => el("span", { text: `Verdict agreement with the answer evaluation · ${t}` })),
+    el("b", { text: `${traced.length} of ${plural(r.questions.length, "question")} traced` }),
+    el("span", { text: `evaluated ${when(r.created_at)}` }),
+    missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace (hover for why)` }) : null,
+    ...agreement.map((t) => el("span", { text: t })),
   ].filter(Boolean));
-  const head = ["Node", "Pass rate", "Mean score", "Runs scored", "Own failures", "Inherited", "Inconclusive", "Did not run", "First failure"];
-  $("#nodes-table thead").replaceChildren(el("tr", {}, head.map((h) => el("th", { text: h }))));
+  // Where failures start: the first node that failed on its own, per question.
+  const starts = r.nodes.filter((n) => n.first_failure > 0).sort((a, b) => b.first_failure - a.first_failure);
+  $("#node-starts").replaceChildren(...(starts.length ? [el("span", { text: "Where failures start:" }),
+    ...starts.map((n) => el("span", { class: "chip", title: `${n.first_failure} question(s) first fail at ${n.name}`, text: `${n.name} · ${n.first_failure}` }))] : []));
+  const topReason = (node) => {
+    const counts = {};
+    for (const q of traced) for (const x of q.runs) if (x.node === node && x.score != null && x.score < 1 && !x.inherited) counts[x.reason] = (counts[x.reason] || 0) + 1;
+    const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    return best ? `${best[0]}${best[1] > 1 ? ` (×${best[1]})` : ""}` : "";
+  };
+  const head = [["Node", "", ""], ["Pass rate", "", "Runs scoring 1 / runs scored"], ["Scored", "num", "Node runs scored"], ["Failed", "num", "Runs below 1 that failed on their own"],
+    ["Inherited", "num", "Runs below 1 only because their input was already wrong"], ["Undecided", "num", "Runs the Node Judge could not decide"],
+    ["Not run", "num", "Questions where the node did not run"], ["First fail", "num", "Questions whose first own failure is this node"]];
+  $("#nodes-table thead").replaceChildren(el("tr", {}, head.map(([h, c, t]) => el("th", { class: c || null, title: t || null, text: h }))));
+  const maxFirst = Math.max(0, ...r.nodes.map((n) => n.first_failure));
   $("#nodes-table tbody").replaceChildren(...r.nodes.map((n) => {
-    const failing = r.questions.filter((q) => q.runs.some((x) => x.node === n.node && x.score != null && x.score < 1 && !x.inherited)).map((q) => q.question_id);
+    const failing = traced.filter((q) => q.runs.some((x) => x.node === n.node && x.score != null && x.score < 1 && !x.inherited)).map((q) => q.question_id);
     const name = failing.length ? el("button", { class: "link-btn", type: "button", title: "Show the questions where this node failed", text: n.name }) : el("span", { text: n.name });
     if (failing.length) name.addEventListener("click", () => filterToQuestions(failing, `${n.name} failed`));
-    return el("tr", {}, el("td", {}, name, el("div", { class: "issue-bug-meta", text: n.node })),
-      el("td", { text: scoreText(n.pass_rate) }), el("td", { text: n.mean_score == null ? "—" : n.mean_score.toFixed(2) }),
-      el("td", { text: String(n.runs_scored) }), el("td", { text: String(n.failed_own) }), el("td", { text: String(n.inherited) }),
-      el("td", { text: String(n.inconclusive) }), el("td", { text: String(n.questions_not_run) }), el("td", { text: String(n.first_failure) }));
+    const rate = n.pass_rate == null ? el("span", { class: "muted", text: "—" })
+      : el("div", { class: "node-rate" }, el("div", { class: `meter ${n.pass_rate >= 1 ? "good" : n.pass_rate <= 0 ? "bad" : ""}` }, el("div", { style: `width:${Math.max(n.pass_rate * 100, n.pass_rate > 0 ? 2 : 0)}%` })), el("b", { text: pct(n.pass_rate) }));
+    const reason = topReason(n.node);
+    return el("tr", { class: n.first_failure && n.first_failure === maxFirst ? "first-fail" : null },
+      el("td", {}, name, el("div", { class: "issue-bug-meta", text: n.node }),
+        reason ? el("div", { class: "node-reason clamp", title: reason, text: `Most common failure: ${reason}` }) : null),
+      el("td", {}, rate),
+      el("td", { class: "num", text: String(n.runs_scored) }), el("td", { class: "num", text: String(n.failed_own) }),
+      el("td", { class: "num", text: String(n.inherited) }), el("td", { class: "num", text: String(n.inconclusive) }),
+      el("td", { class: "num", text: String(n.questions_not_run) }), el("td", { class: "num", text: String(n.first_failure) }));
   }));
 }
 
 function renderRca() {
   const report = state.rca;
-  const canRun = nodeOn() && Boolean(state.nodeCatalogText) && done().has("evaluate");
-  $("#rca-block").classList.toggle("hidden", !(state.kpis && (report || canRun)));
-  const button = el("button", { class: "btn btn-sm btn-primary", type: "button", text: report ? "Run RCA again" : "Run RCA on failed questions" });
+  const canRun = nodeReady() && done().has("evaluate");
+  $("#rca-block").classList.toggle("hidden", !(state.kpis && (report || nodeOn())));
+  const button = $("#run-rca");
+  button.textContent = report ? "Run RCA again" : "Run RCA on failed questions";
   button.disabled = state.busy || !canRun;
-  button.addEventListener("click", runRca);
+  button.title = canRun ? "" : !nodeConnection() ? "Connect the node trace API on the Product connection page first" : "Available after the Evaluate step";
   if (!report) {
-    $("#rca-sub").replaceChildren(el("span", { text: "Analyses each failed, unanswered or errored question from its raw session log." }), button);
+    $("#rca-sub").replaceChildren(el("span", { text: canRun ? "Analyses each failed, unanswered or errored question from its raw session log." : button.title }));
     $("#rca").replaceChildren();
     return;
   }
@@ -586,8 +665,9 @@ function renderRca() {
   const top = Object.entries(byNode).sort((a, b) => b[1] - a[1]).map(([n, c]) => `${n} ${c}`).join(" · ");
   const failedCount = report.results.length - analysed.length;
   $("#rca-sub").replaceChildren(...[el("b", { text: `${analysed.length} of ${plural(report.results.length, "failed question")} analysed` }),
+    el("span", { text: `run ${when(report.created_at)}` }),
     top ? el("span", { text: `Root cause by node: ${top}` }) : null,
-    failedCount ? el("span", { class: "issues-warn", text: `${failedCount} could not be analysed` }) : null, button].filter(Boolean));
+    failedCount ? el("span", { class: "issues-warn", text: `${failedCount} could not be analysed` }) : null].filter(Boolean));
   if (!report.results.length) { $("#rca").replaceChildren(el("div", { class: "empty-card", text: "No failed questions to analyse." })); return; }
   $("#rca").replaceChildren(...report.results.map(rcaCard));
 }
@@ -932,6 +1012,7 @@ function updateUi() {
   $("#progress-label").textContent = `${completed} of ${STEPS.length} steps`;
   $("#run-all").disabled = !state.runId || state.busy || completed === STEPS.length || !evaluationLocked();
   updateExtraSteps();
+  renderNodeConnection();
   $("#connect").disabled = !canConnect();
   $("#disconnect").disabled = !state.runId || state.busy || !(state.run && (state.run.connection || state.run.contract));
   updateReadiness();
@@ -960,7 +1041,9 @@ function updateUi() {
 
   const csv = $("#download-csv");
   csv.classList.toggle("disabled", !state.runId);
-  csv.href = state.runId ? `/api/runs/${state.runId}/results.csv` : "#";
+  const withNodes = state.nodeDetails && state.nodeColumns.length > 0;
+  csv.href = state.runId ? `/api/runs/${state.runId}/results.csv${withNodes ? "?nodes=true" : ""}` : "#";
+  csv.lastChild.textContent = withNodes ? "results.csv + node details" : "results.csv";
   const kpiCsv = $("#download-kpis");
   kpiCsv.classList.toggle("disabled", !state.kpis);
   kpiCsv.href = state.kpis ? `/api/runs/${state.runId}/artifacts/kpis.csv` : "#";
@@ -1106,6 +1189,8 @@ function applyRun(body) {
   state.nodeReport = body.node_evaluation || null;
   state.rca = body.rca || null;
   if ("node_catalog_text" in body) state.nodeCatalogText = body.node_catalog_text || null;
+  state.nodeColumns = body.node_columns || [];
+  state.nodeRows = body.node_rows || {};
   state.questions = body.questions || [];
   state.metricConfig = body.metric_config || null;
   state.metricIds = body.metric_ids || [];
@@ -1416,12 +1501,29 @@ function renderFilterCounts() {
   } else chip.classList.add("hidden");
 }
 
+function nodeCell(key, value) {
+  if (key.endsWith("_score")) {
+    const n = Number(value.split(" ")[0]);
+    if (value && !Number.isNaN(n)) return el("td", { class: "num nowrap" }, scoreChip(String(n), true), value.includes("runs") ? el("small", { class: "muted", text: ` ${value.slice(value.indexOf("("))}` }) : null);
+    return el("td", { class: "nowrap muted", text: value });
+  }
+  if (key === "first_failing_node") return el("td", { class: "nowrap", text: value });
+  return value ? el("td", { class: "wide" }, el("div", { class: "clamp", title: value, text: value })) : el("td", {});
+}
+
 function renderTable() {
   renderFilterCounts();
   const all = state.allColumns && state.rows.length;
-  const columns = all
+  const base = all
     ? Object.keys(state.rows[0]).filter((key) => state.rows.some((r) => r[key])).map((k) => [k, human(k)])
     : mainColumns();
+  const showNodes = state.nodeDetails && state.nodeColumns.length > 0;
+  $("#node-details-toggle").classList.toggle("hidden", !state.nodeColumns.length);
+  const nodeKeys = new Set(showNodes ? state.nodeColumns.map(([key]) => key) : []);
+  // Node details sit right after the verdict, so they are on screen without scrolling.
+  const at = base.findIndex(([key]) => key === "final_verdict");
+  const columns = !showNodes ? base : at < 0 ? [...base, ...state.nodeColumns]
+    : [...base.slice(0, at + 1), ...state.nodeColumns, ...base.slice(at + 1)];
   const metrics = activeMetrics();
   const rows = filteredRows();
   $("#results-table thead").replaceChildren(el("tr", {}, columns.map(([key, label]) => el("th", { class: metrics.includes(key) && !all ? "num" : null, text: label }))));
@@ -1433,6 +1535,7 @@ function renderTable() {
   body.replaceChildren(...rows.map((row) => {
     const judged = row.final_verdict && row.final_verdict !== "recorded_only";
     const cells = columns.map(([key]) => {
+      if (nodeKeys.has(key)) return nodeCell(key, (state.nodeRows[row.question_id] || {})[key] || "");
       const value = row[key] || "";
       if (all) {
         if (key === "final_verdict" && value) return el("td", { class: "nowrap" }, verdictPill(value), " ", cutBadge(rowEvaluation(row)));
@@ -1774,6 +1877,10 @@ async function boot() {
   $("#remove-guidance").addEventListener("click", () => saveGuidance(true));
   $("#reevaluate").addEventListener("click", reevaluate);
   $("#node-enabled").addEventListener("change", toggleNodes);
+  wireDrop($("[data-node-contract-drop]"), setNodeContractFile);
+  $("#node-api-url").addEventListener("input", renderNodeConnection);
+  $("#node-connect").addEventListener("click", connectNodes);
+  $("#node-disconnect").addEventListener("click", disconnectNodes);
   $("#save-nodes").addEventListener("click", () => saveNodes(true));
   $("#run-nodes").addEventListener("click", runNodeEvaluation);
   $("#node-text").addEventListener("input", renderNodeSettings);
@@ -1808,6 +1915,9 @@ async function boot() {
   });
   $("#search").addEventListener("input", (e) => { state.search = e.target.value; renderTable(); });
   $("#all-columns").addEventListener("change", (e) => { state.allColumns = e.target.checked; renderTable(); });
+  $("#node-details").addEventListener("change", (e) => { state.nodeDetails = e.target.checked; renderTable(); updateUi(); });
+  $("#report-run-nodes").addEventListener("click", () => runNodeEvaluation({ stay: true }));
+  $("#run-rca").addEventListener("click", runRca);
   $("#print").addEventListener("click", () => window.print());
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#scrim").addEventListener("click", closeDrawer);

@@ -217,12 +217,38 @@ def record_evaluation(subject: str, detail: str, sections: list[tuple[str, Any]]
     (input contract, evidence preparation, judge invocations, lookups, metric decisions, final
     verdict). Only ids, summaries and decisions: raw prompts are already in the LLM CALL
     blocks and are not repeated here."""
+    _record_block("EVALUATION TRACE", subject, detail, sections)
+
+
+def record_node_trace(
+    kind: str, subject: str, detail: str, sections: list[tuple[str, Any]]
+) -> None:
+    """A NODE EVALUATION TRACE / RCA TRACE block (D266): one question's node scores, checks and
+    first failing node, or its root-cause result. Prompts are in the LLM CALL blocks."""
+    _record_block(kind, subject, detail, sections)
+
+
+def record_node_api(
+    *, url: str, header_names: list[str], status: int | None, body: Any, error: str | None
+) -> None:
+    """A NODE API block (D266): one GET of the product's node trace / raw log API."""
+    log = _log.get()
+    if log is None:
+        return
+    headers = ", ".join(header_names) or "none"
+    outcome = f"HTTP {status}" if status is not None else "failed"
+    parts = [_head(log, log.next_seq(), "NODE API", f"GET {url} · {outcome} · headers: {headers}")]
+    parts.append(_section("ERROR", error) if error else _section("RESPONSE", body))
+    log.write_text("".join(parts))
+
+
+def _record_block(kind: str, subject: str, detail: str, sections: list[tuple[str, Any]]) -> None:
     log = _log.get()
     if log is None:
         return
     token = _subject.set(subject)
     try:
-        parts = [_head(log, log.next_seq(), "EVALUATION TRACE", detail)]
+        parts = [_head(log, log.next_seq(), kind, detail)]
     finally:
         _subject.reset(token)
     parts.extend(_section(title, value) for title, value in sections)

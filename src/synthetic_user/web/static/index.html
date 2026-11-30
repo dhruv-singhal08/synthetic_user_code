@@ -498,7 +498,8 @@
         <div class="head-actions">
           <button id="print" class="btn" type="button"><svg class="ic"><use href="#i-print"/></svg>Print / PDF</button>
           <a id="download-kpis" class="btn disabled" href="#"><svg class="ic"><use href="#i-download"/></svg>kpis.csv</a>
-          <a id="download-csv" class="btn btn-primary disabled" href="#"><svg class="ic"><use href="#i-download"/></svg>results.csv</a>
+          <a id="download-csv" class="btn disabled" href="#" title="The same results as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</a>
+          <a id="download-xlsx" class="btn btn-primary disabled" href="#" title="Question results as an Excel workbook"><svg class="ic"><use href="#i-download"/></svg>results.xlsx</a>
         </div>
       </div>
 
@@ -552,7 +553,7 @@
       </div>
 
       <div class="section-row">
-        <h2 class="section-title">Question results <span class="section-note">Same rows as results.csv · select a row for the full evaluation</span></h2>
+        <h2 class="section-title">Question results <span class="section-note">Same rows as the results.xlsx / CSV download · select a row for the full evaluation</span></h2>
       </div>
       <article class="card">
         <div class="toolbar">
@@ -567,8 +568,8 @@
           <div class="search"><svg class="ic"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search questions, scenarios, findings" aria-label="Search results"></div>
           <div id="issue-filter" class="filter-chip hidden"></div>
           <div class="spacer"></div>
-          <label class="toggle small hidden" id="node-details-toggle" title="Per-question node scores and reasons; also added to the results.csv download"><input type="checkbox" id="node-details"><span>Node details</span></label>
-          <label class="toggle small"><input type="checkbox" id="all-columns"><span>All relevant details</span></label>
+          <label class="toggle small hidden" id="node-details-toggle" title="Per-question node scores and reasons; also added to the results.xlsx / CSV download"><input type="checkbox" id="node-details" autocomplete="off"><span>Node details</span></label>
+          <label class="toggle small"><input type="checkbox" id="all-columns" autocomplete="off"><span>All relevant details</span></label>
         </div>
         <div class="table-wrap"><table class="table results" id="results-table"><thead></thead><tbody></tbody></table></div>
       </article>

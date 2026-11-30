@@ -863,3 +863,30 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   report node table + chips + header buttons; Node details adds columns after the verdict and
   switches the CSV link to "+ node details"; no console errors.
 
+## Node evaluation fixes from a real run (2026-11-30) - user report (D268)
+
+- Files: models/node_eval.py (aliases, lenient node lookup, unmatched_nodes, other_nodes,
+  NodeCheck.score_cap), nodes/node_eval/checks.py (judged_artifact fallback, capping metric
+  check), evaluator.py (lenient judge matching, context-wide evidence, node-by-node fallback,
+  richer context, capped scoring, short undecided reason), judge_prompt.py/.yaml (cheat sheet,
+  findings, evidence rule, partial-input rule), app.js (unmatched names on the report),
+  generate_sql.nodes.yaml + node_template.yaml (validator alias, id matching notes), tests.
+- Gate: ruff / format / mypy pass; pytest 903 passed. Browser: report shows the unmatched names.
+- NOT verified: the real /eval node names (the report line now shows them) and Node Judge
+  quality with SafeChain.
+
+## Excel results download (2026-11-30) - user request (D269)
+
+- Files: core/xlsx_writer.py (new), web/workspace.py (_result_table, results_workbook),
+  web/server.py (GET results.xlsx), index.html / app.js (results.xlsx primary + CSV secondary,
+  both follow Node details; toggle state synced on load), tests/web/test_server.py, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 904 passed. Browser: toggle -> link + label change,
+  reload consistent, downloaded workbook opened with openpyxl (Results with node columns,
+  Node accuracy sheet).
+
+## Node evaluation in run.log (2026-11-30) - user question (D270)
+
+- Files: core/trace.py (record_node_api, record_node_trace), adapters/node_trace.py (NODE API
+  blocks), nodes/node_eval/evaluator.py (NODE EVALUATION TRACE), nodes/rca/analyst.py (RCA
+  TRACE), tests/web/test_server.py (run.log assertions). Gate: pytest 904 passed.
+

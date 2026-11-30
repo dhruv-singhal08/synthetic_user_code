@@ -36,6 +36,7 @@ class JudgeContext:
     response_type: str
     final: str
     verdict: str
+    findings: str = "none"
 
 
 def bounded_json(value: Any, max_chars: int) -> str:
@@ -76,7 +77,7 @@ def build_node_judge_prompt(
         for item in runs
     ]
     other_lines = [
-        f"- {run.key} (step {run.seq}, turn {run.turn}): {bounded_json(run.output, max_chars // 4)}"
+        f"- {run.key} (step {run.seq}, turn {run.turn}): {bounded_json(run.output, max_chars // 2)}"
         for run in others
     ]
     user = PROMPTS.text(
@@ -94,6 +95,7 @@ def build_node_judge_prompt(
             response_type=context.response_type,
             final=context.final,
             verdict=context.verdict,
+            findings=context.findings,
         ),
         runs="\n\n".join(blocks),
         others="\n".join(other_lines) or PROMPTS.text("no_others"),

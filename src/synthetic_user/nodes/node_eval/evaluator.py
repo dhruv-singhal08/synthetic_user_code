@@ -17,7 +17,6 @@ A missing trace or a failed Node Judge call is recorded per question, never rais
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -30,7 +29,7 @@ from pydantic import Field
 from synthetic_user.adapters.node_trace import NodeTraceClient, NodeTraceError
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import LLMOutputValidationError, LLMProviderError
-from synthetic_user.core.trace import trace_subject
+from synthetic_user.core.trace import record_node_trace, trace_subject
 from synthetic_user.guidance.structurer import compact
 from synthetic_user.llm.base import LLMClient
 from synthetic_user.llm.structured import generate_structured
@@ -110,15 +109,33 @@ def final_artifact(execution: ExecutionRecord, trace: NodeTrace | None) -> str |
     return None
 
 
-def judge_problems(draft: NodeJudgeDraft, runs: Sequence[JudgedRun], question: str) -> list[str]:
-    wanted = {item.run.key: item.run for item in runs}
+def _norm(name: str) -> str:
+    return name.strip().casefold()
+
+
+def run_lookup(runs: Sequence[JudgedRun]) -> dict[tuple[str, int], JudgedRun]:
+    """(node name as the judge may write it, run) -> run: the trace name, the node id or the node
+    display name, case-insensitive (a judge often writes the id of a subgraph-qualified node)."""
+    out: dict[tuple[str, int], JudgedRun] = {}
+    for item in runs:
+        for name in (item.run.node, item.spec.id, item.spec.name, *item.spec.aliases):
+            out.setdefault((_norm(name), item.run.run), item)
+    return out
+
+
+def judge_problems(draft: NodeJudgeDraft, runs: Sequence[JudgedRun], source: str) -> list[str]:
+    """``source``: compact text of everything the judge was shown (evidence may quote any of it:
+    a node's input / output, another node, the question, criteria, cheat sheet or schema)."""
+    lookup = run_lookup(runs)
     seen: set[str] = set()
     problems: list[str] = []
     for judged in draft.node_runs:
+        item = lookup.get((_norm(judged.node), judged.run))
         key = f"{judged.node}#{judged.run}"
-        if key not in wanted:
+        if item is None:
             problems.append(PROMPTS.text("unknown_run", run_key=key))
             continue
+        key = item.run.key
         if key in seen:
             problems.append(PROMPTS.text("duplicate_run", run_key=key))
         seen.add(key)
@@ -129,20 +146,14 @@ def judge_problems(draft: NodeJudgeDraft, runs: Sequence[JudgedRun], question: s
             problems.append(PROMPTS.text("score_without_failure", run_key=key))
         if judged.score >= 1 and fails:
             problems.append(PROMPTS.text("failure_with_full_score", run_key=key))
-        run = wanted[key]
-        source = compact(
-            json.dumps(run.input, ensure_ascii=False, default=str)
-            + json.dumps(run.output, ensure_ascii=False, default=str)
-            + question
-        )
         for check in fails:
             if not check.evidence or not check.evidence.strip():
                 problems.append(PROMPTS.text("missing_evidence", run_key=key, check=check.check))
             elif compact(check.evidence) not in source:
                 problems.append(PROMPTS.text("evidence_not_found", run_key=key, check=check.check))
-    for key in wanted:
-        if key not in seen:
-            problems.append(PROMPTS.text("missing_run", run_key=key))
+    for item in runs:
+        if item.run.key not in seen:
+            problems.append(PROMPTS.text("missing_run", run_key=item.run.key))
     return problems
 
 
@@ -180,6 +191,9 @@ class NodeEvaluator:
             nodes=self._kpis(questions),
             questions=questions,
             verdict_agreement=self._agreement(questions),
+            unmatched_nodes=dict(
+                sorted(Counter(name for q in questions for name in q.other_nodes).items())
+            ),
         )
 
     async def fetch_trace(self, session_id: str) -> NodeTrace:
@@ -187,6 +201,12 @@ class NodeEvaluator:
             return await self._client.node_trace(session_id)
 
     async def _question(self, case: NodeCase) -> QuestionNodeEvaluation:
+        with trace_subject(case.question.question_id):
+            result = await self._question_inner(case)
+        _record(result)
+        return result
+
+    async def _question_inner(self, case: NodeCase) -> QuestionNodeEvaluation:
         execution = case.execution
         base: dict[str, Any] = {
             "question_id": case.question.question_id,
@@ -222,13 +242,14 @@ class NodeEvaluator:
             judged.append(JudgedRun(spec, run, code_checks(spec, run, ctx)))
         drafts, judge_note = await self._judge(case, trace, ctx, judged, others)
         runs = [self._result(item, drafts.get(item.run.key), judge_note) for item in judged]
-        present = {run.node for run in trace.node_runs}
+        present = {item.spec.id for item in judged}
         first = next((r.node for r in runs if _own_failure(r)), None)
         return QuestionNodeEvaluation(
             **base,
             trace_status=TraceStatus.OK,
             runs=runs,
             not_run=[n.id for n in self._catalog.nodes if n.id not in present],
+            other_nodes=sorted({run.node for run in others}),
             first_failing_node=first,
             judge_note=judge_note,
         )
@@ -241,27 +262,64 @@ class NodeEvaluator:
         judged: Sequence[JudgedRun],
         others: Sequence[NodeRun],
     ) -> tuple[dict[str, RunDraft], str | None]:
+        """ONE call for all rubric runs; when its reply stays invalid, one call per run (a bad
+        judgement of one node no longer leaves every node of the question undecided)."""
         to_judge = [item for item in judged if item.spec.rubric]
         if not to_judge:
             return {}, None
         context = self._context(case, trace, ctx)
-        system, user = build_node_judge_prompt(context, to_judge, others, self._max_chars)
+        qid = case.question.question_id
         try:
-            async with self._calls:
-                with trace_subject(f"{case.question.question_id} node judge"):
-                    draft = await generate_structured(
-                        self._llm,
-                        system,
-                        user,
-                        NodeJudgeDraft,
-                        max_retries=self._settings.llm.max_validation_retries,
-                        post_validate=lambda d: judge_problems(d, to_judge, context.question),
-                        cumulative_feedback=True,
-                    )
-        except (LLMOutputValidationError, LLMProviderError) as exc:
-            self._log.warning("%s: Node Judge failed: %s", case.question.question_id, exc)
+            return await self._judge_call(context, to_judge, others, f"{qid} node judge"), None
+        except LLMOutputValidationError as exc:
+            self._log.warning("%s: Node Judge reply invalid; judging node by node: %s", qid, exc)
+        except LLMProviderError as exc:
+            self._log.warning("%s: Node Judge failed: %s", qid, exc)
             return {}, f"Node Judge failed: {exc}"
-        return {f"{d.node}#{d.run}": d for d in draft.node_runs}, None
+        drafts: dict[str, RunDraft] = {}
+        notes: list[str] = []
+        results = await asyncio.gather(
+            *(
+                self._judge_call(context, [item], others, f"{qid} node judge {item.run.key}")
+                for item in to_judge
+            ),
+            return_exceptions=True,
+        )
+        for item, result in zip(to_judge, results, strict=True):
+            if isinstance(result, LLMOutputValidationError | LLMProviderError):
+                notes.append(f"{item.run.key}: {result}")
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                drafts.update(result)
+        return drafts, ("Node Judge could not decide " + "; ".join(notes)) if notes else None
+
+    async def _judge_call(
+        self,
+        context: JudgeContext,
+        runs: Sequence[JudgedRun],
+        others: Sequence[NodeRun],
+        subject: str,
+    ) -> dict[str, RunDraft]:
+        system, user = build_node_judge_prompt(context, runs, others, self._max_chars)
+        source = compact(user)
+        async with self._calls:
+            with trace_subject(subject):
+                draft = await generate_structured(
+                    self._llm,
+                    system,
+                    user,
+                    NodeJudgeDraft,
+                    max_retries=self._settings.llm.max_validation_retries,
+                    post_validate=lambda d: judge_problems(d, runs, source),
+                    cumulative_feedback=True,
+                )
+        lookup = run_lookup(runs)
+        return {
+            lookup[(_norm(d.node), d.run)].run.key: d
+            for d in draft.node_runs
+            if (_norm(d.node), d.run) in lookup
+        }
 
     def _context(self, case: NodeCase, trace: NodeTrace, ctx: CheckContext) -> JudgeContext:
         evaluation = case.evaluation
@@ -270,6 +328,32 @@ class NodeEvaluator:
             if evaluation is not None and evaluation.verdict is not None
             else "not judged"
         )
+        findings = (
+            [
+                {"metric": f.category, "severity": f.severity.value, "finding": f.description}
+                for f in evaluation.findings
+                if f.exempted_by is None
+            ]
+            if evaluation is not None
+            else []
+        )
+        cheat_sheet: object = (
+            {
+                "tables": [
+                    {
+                        "name": t.name,
+                        "columns": [c.name for c in t.columns],
+                        "rules": t.rules,
+                        "why": t.why,
+                    }
+                    for t in case.pack.tables
+                ],
+                "joins": [j.model_dump(mode="json") for j in case.pack.joins],
+                "rules": [f"{r.id}: {r.rule}" for r in case.pack.rules],
+            }
+            if case.pack is not None
+            else "-"
+        )
         return JudgeContext(
             question=case.question.utterance,
             turns="; ".join(f"{t.turn} {t.kind}: {t.text}" for t in trace.turns) or "-",
@@ -277,15 +361,19 @@ class NodeEvaluator:
             capability=case.scenario.capability.value,
             ambiguity=case.question.question_characteristics.ambiguity_level.value,
             criteria="; ".join(case.scenario.success_criteria),
-            tables=", ".join(t.name for t in case.pack.tables) if case.pack else "-",
-            schema=bounded_json(_schema_summary(trace), self._max_chars * 2),
+            tables=bounded_json(cheat_sheet, self._max_chars),
+            schema=bounded_json(_schema_summary(trace), self._max_chars * 3),
             response_type=trace.final.response_type or "unknown",
             final=bounded_json(ctx.final_artifact or trace.final.response, self._max_chars),
             verdict=verdict,
+            findings=bounded_json(findings, self._max_chars) if findings else "none",
         )
 
     @staticmethod
     def _result(item: JudgedRun, draft: RunDraft | None, judge_note: str | None) -> NodeRunResult:
+        """A failed code check scores 0; a failed capping check (the answer evaluation's metric
+        for the final SQL) limits the score; otherwise the Node Judge's score, or 1 when the node
+        has no rubric and every code check passed."""
         checks = list(item.code_checks)
         if draft is not None:
             checks.extend(
@@ -298,47 +386,49 @@ class NodeEvaluator:
                 )
                 for c in draft.checks
             )
-        code_failures = failed(item.code_checks)
+        failures = failed(item.code_checks)
+        hard = [c for c in failures if c.score_cap is None]
+        caps = [c.score_cap for c in failures if c.score_cap is not None]
         base: dict[str, Any] = {
             "node": item.spec.id,
             "run": item.run.run,
             "seq": item.run.seq,
             "turn": item.run.turn,
+            "checks": checks,
         }
-        if code_failures:
-            reason = "; ".join(c.detail for c in code_failures)
+        inherited = draft.inherited if draft is not None else False
+        if hard:
+            reason = "; ".join(c.detail for c in hard)
             if draft is not None and draft.score < 1:
                 reason = f"{reason}; {draft.reason}"
             return NodeRunResult(
-                **base,
-                status=NodeRunStatus.SCORED,
-                score=0.0,
-                inherited=draft.inherited if draft is not None else False,
-                reason=reason,
-                checks=checks,
+                **base, status=NodeRunStatus.SCORED, score=0.0, inherited=inherited, reason=reason
             )
-        if draft is not None:
-            return NodeRunResult(
-                **base,
-                status=NodeRunStatus.SCORED,
-                score=draft.score,
-                inherited=draft.inherited and draft.score < 1,
-                reason=draft.reason,
-                checks=checks,
-            )
-        if item.spec.rubric:
+        if draft is None and item.spec.rubric and not caps:
             return NodeRunResult(
                 **base,
                 status=NodeRunStatus.INCONCLUSIVE,
-                reason=judge_note or "not judged",
-                checks=checks,
+                reason="not decided: the Node Judge reply was invalid or failed (see run.log)"
+                if judge_note
+                else "not judged",
+            )
+        score = draft.score if draft is not None else 1.0
+        reasons = [draft.reason] if draft is not None and draft.score < 1 else []
+        if caps and min(caps) < score:
+            score = min(caps)
+            reasons = [c.detail for c in failures if c.score_cap is not None] + reasons
+        if not reasons:
+            reasons = (
+                [draft.reason]
+                if draft is not None
+                else ["every code check passed" if checks else "no check applied"]
             )
         return NodeRunResult(
             **base,
             status=NodeRunStatus.SCORED,
-            score=1.0,
-            reason="every code check passed" if checks else "no check applied",
-            checks=checks,
+            score=score,
+            inherited=inherited and score < 1,
+            reason="; ".join(reasons),
         )
 
     def _kpis(self, questions: Sequence[QuestionNodeEvaluation]) -> list[NodeKpi]:
@@ -380,6 +470,43 @@ class NodeEvaluator:
                         label = check.detail.split(":", 1)[0]
                         out.setdefault(run.node, Counter())[label] += 1
         return {node: dict(counts) for node, counts in out.items()}
+
+
+def _record(result: QuestionNodeEvaluation) -> None:
+    """One NODE EVALUATION TRACE block per question in run.log (scores, reasons, checks)."""
+    if result.trace_status is not TraceStatus.OK:
+        detail = f"no node trace: {result.trace_note}"
+    else:
+        detail = f"first failing node: {result.first_failing_node or 'none'}"
+    record_node_trace(
+        "NODE EVALUATION TRACE",
+        result.question_id,
+        f"{detail} · session {result.session_id or '-'}",
+        [
+            (
+                "NODE RUNS",
+                [
+                    {
+                        "node": f"{r.node}#{r.run}",
+                        "step": r.seq,
+                        "turn": r.turn,
+                        "score": r.score if r.score is not None else r.status.value,
+                        "inherited": r.inherited,
+                        "reason": r.reason,
+                        "checks": [
+                            f"[{c.source.value}] {c.check}: {c.outcome.value} - {c.detail}"
+                            + (f" (score cap {c.score_cap:g})" if c.score_cap is not None else "")
+                            for c in r.checks
+                        ],
+                    }
+                    for r in result.runs
+                ],
+            ),
+            ("NOT RUN (evaluated nodes absent from the trace)", result.not_run or None),
+            ("OTHER TRACE NODES (context, not scored)", result.other_nodes or None),
+            ("NODE JUDGE", result.judge_note or "ok"),
+        ],
+    )
 
 
 def _schema_summary(trace: NodeTrace) -> list[dict[str, object]]:

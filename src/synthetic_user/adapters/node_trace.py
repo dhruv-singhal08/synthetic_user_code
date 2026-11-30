@@ -14,11 +14,14 @@ from urllib.parse import quote
 from synthetic_user.adapters.http_common import HttpRequest, HttpResult, host
 from synthetic_user.adapters.http_json import urllib_transport
 from synthetic_user.core.exceptions import ProductAdapterError
+from synthetic_user.core.trace import record_node_api
 from synthetic_user.models.node_eval import NodeTrace, TraceApi
 
 Transport = Callable[[HttpRequest], Awaitable[HttpResult]]
 # Characters of an error body quoted in the reason.
 MAX_ERROR_BODY_CHARS = 300
+# Characters of a raw session log shown in run.log (the RCA call's condensed log is logged too).
+RAW_PREVIEW_CHARS = 3_000
 
 
 class NodeTraceError(ProductAdapterError):
@@ -35,7 +38,7 @@ class NodeTraceClient:
         return self._api.raw_url is not None
 
     async def node_trace(self, session_id: str) -> NodeTrace:
-        body = await self._get(self._api.eval_url, session_id)
+        body = await self._get(self._api.eval_url, session_id, preview=False)
         try:
             trace = NodeTrace.model_validate(json.loads(body))
         except ValueError as exc:  # JSON or schema error
@@ -49,9 +52,12 @@ class NodeTraceClient:
     async def raw_log(self, session_id: str) -> str:
         if self._api.raw_url is None:
             raise NodeTraceError("the node information has no trace_api.raw_url")
-        return await self._get(self._api.raw_url, session_id)
+        return await self._get(self._api.raw_url, session_id, preview=True)
 
-    async def _get(self, template: str, session_id: str) -> str:
+    async def _get(self, template: str, session_id: str, *, preview: bool) -> str:
+        """GET with ``{session_id}`` filled; every call is a NODE API block in run.log (header
+        names only; a raw log is shown as its size and first characters: the condensed log the
+        RCA call used is in its LLM CALL block)."""
         url = template.replace("{session_id}", quote(session_id, safe=""))
         request = HttpRequest(
             method="GET",
@@ -61,11 +67,19 @@ class NodeTraceClient:
             timeout=self._api.timeout_seconds,
             ssl_verify=self._api.ssl_verify,
         )
+        names = sorted(self._api.headers)
         try:
             result = await self._transport(request)
         except (ProductAdapterError, TimeoutError) as exc:
+            record_node_api(url=url, header_names=names, status=None, body=None, error=str(exc))
             raise NodeTraceError(f"GET {host(url)} failed: {exc}") from exc
         text = result.body.decode("utf-8", errors="replace")
+        shown = (
+            f"{len(text):,} characters; first {RAW_PREVIEW_CHARS:,}:\n{text[:RAW_PREVIEW_CHARS]}"
+            if preview and len(text) > RAW_PREVIEW_CHARS
+            else text
+        )
+        record_node_api(url=url, header_names=names, status=result.status, body=shown, error=None)
         if result.status != 200:
             raise NodeTraceError(
                 f"GET {host(url)} returned HTTP {result.status}: {text[:MAX_ERROR_BODY_CHARS]}"

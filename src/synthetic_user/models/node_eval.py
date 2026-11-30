@@ -13,6 +13,7 @@ Three kinds of models:
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -134,7 +135,10 @@ class VerdictAgreement(StrictModel):
 
 
 class NodeSpec(StrictModel):
-    id: NonEmptyStr = Field(pattern=NODE_ID_PATTERN)  # exactly as the trace names the node
+    # The node name in the trace. Also matched: an alias, and the last part of a subgraph-qualified
+    # name ("sql_postprocessing:sql_query_validator_llm_as_judge", "a/b", "a.b"), case-insensitive.
+    id: NonEmptyStr = Field(pattern=NODE_ID_PATTERN)
+    aliases: list[NonEmptyStr] = Field(default_factory=list)
     name: NonEmptyStr
     purpose: NonEmptyStr
     # Code checks (cheap, objective). Paths address the node run: input.x / output.y[*].z.
@@ -165,8 +169,17 @@ class NodeCatalog(StrictModel):
             raise ValueError("node ids must be unique")
         return self
 
-    def node(self, node_id: str) -> NodeSpec | None:
-        return next((n for n in self.nodes if n.id == node_id), None)
+    def node(self, trace_name: str) -> NodeSpec | None:
+        """The evaluated node a trace node name refers to (see ``NodeSpec.id``)."""
+        wanted = {trace_name.casefold(), re.split(r"[:/.]", trace_name)[-1].casefold()}
+        return next(
+            (
+                n
+                for n in self.nodes
+                if {n.id.casefold(), *(a.casefold() for a in n.aliases)} & wanted
+            ),
+            None,
+        )
 
 
 # --- node trace (product API, evaluation contract v1.0) ---------------------------------------
@@ -238,6 +251,9 @@ class NodeCheck(StrictModel):
     outcome: CheckOutcome
     detail: NonEmptyStr
     evidence: str | None = None
+    # A failed check that LIMITS the run's score to this value instead of scoring it 0 (the
+    # answer evaluation's metric score for the run that produced the final SQL).
+    score_cap: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class NodeRunStatus(StrEnum):
@@ -272,6 +288,8 @@ class QuestionNodeEvaluation(StrictModel):
     runs: list[NodeRunResult] = Field(default_factory=list)
     # Evaluated nodes that did not run in this session (not applicable).
     not_run: list[NonEmptyStr] = Field(default_factory=list)
+    # Trace node names that matched no evaluated node (context only; shows naming mismatches).
+    other_nodes: list[NonEmptyStr] = Field(default_factory=list)
     first_failing_node: NonEmptyStr | None = None
     judge_note: str | None = None  # why the Node Judge could not decide (if it failed)
 
@@ -297,6 +315,9 @@ class NodeEvaluationReport(StrictModel):
     questions: list[QuestionNodeEvaluation] = Field(default_factory=list)
     # Verdict agreement of an LLM-as-judge node with this tool's verdict on the final artifact.
     verdict_agreement: dict[NonEmptyStr, dict[NonEmptyStr, int]] = Field(default_factory=dict)
+    # Trace node names that matched no evaluated node -> number of questions (a naming mismatch
+    # shows here instead of the node silently counting as "did not run").
+    unmatched_nodes: dict[NonEmptyStr, int] = Field(default_factory=dict)
 
 
 # --- root-cause analysis -------------------------------------------------------------------------

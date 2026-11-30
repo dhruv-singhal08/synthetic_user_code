@@ -23,7 +23,7 @@ from pydantic import Field
 from synthetic_user.adapters.node_trace import NodeTraceClient, NodeTraceError
 from synthetic_user.core.config import AppConfig
 from synthetic_user.core.exceptions import LLMOutputValidationError, LLMProviderError
-from synthetic_user.core.trace import trace_subject
+from synthetic_user.core.trace import record_node_trace, trace_subject
 from synthetic_user.guidance.structurer import compact
 from synthetic_user.llm.base import LLMClient
 from synthetic_user.llm.structured import generate_structured
@@ -144,6 +144,24 @@ class RootCauseAnalyst:
         return RcaReport(created_at=self._now(), product=self._catalog.product, results=results)
 
     async def _one(self, case: RcaCase, nodes_eval: QuestionNodeEvaluation | None) -> RcaResult:
+        with trace_subject(case.question.question_id):
+            result = await self._one_inner(case, nodes_eval)
+        detail = (
+            f"root cause: {result.root_cause_node} ({result.owner.value if result.owner else '-'})"
+            if result.status == "analysed"
+            else f"not analysed: {result.note}"
+        )
+        record_node_trace(
+            "RCA TRACE",
+            result.question_id,
+            f"{detail} · session {result.session_id or '-'}",
+            [("RESULT", result.model_dump(mode="json", exclude_none=True))],
+        )
+        return result
+
+    async def _one_inner(
+        self, case: RcaCase, nodes_eval: QuestionNodeEvaluation | None
+    ) -> RcaResult:
         execution = case.execution
         base: dict[str, Any] = {
             "question_id": case.question.question_id,

@@ -613,6 +613,11 @@ function renderNodes() {
     el("span", { text: `evaluated ${when(r.created_at)}` }),
     missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace (hover for why)` }) : null,
     ...agreement.map((t) => el("span", { text: t })),
+    Object.keys(r.unmatched_nodes || {}).length ? el("span", {
+      class: "muted",
+      title: "Node names found in the traces that match no node id or alias in the node instructions (shown as context to the Node Judge, not scored). If a node you expect to be scored is listed here, add this exact name to its aliases.",
+      text: `Not evaluated (in traces): ${Object.entries(r.unmatched_nodes).map(([n, c]) => `${n} (${c})`).join(" · ")}`,
+    }) : null,
   ].filter(Boolean));
   // Where failures start: the first node that failed on its own, per question.
   const starts = r.nodes.filter((n) => n.first_failure > 0).sort((a, b) => b.first_failure - a.first_failure);
@@ -1039,11 +1044,17 @@ function updateUi() {
   $("#context-block").classList.toggle("hidden", !needsContext());
   renderRunCallout(connection, mock, d);
 
+  // Downloads follow the Node details toggle: on = the node columns (+ a Node accuracy sheet).
+  const withNodes = state.nodeDetails && state.nodeColumns.length > 0;
+  const query = withNodes ? "?nodes=true" : "";
+  const xlsx = $("#download-xlsx");
+  xlsx.classList.toggle("disabled", !state.runId);
+  xlsx.href = state.runId ? `/api/runs/${state.runId}/results.xlsx${query}` : "#";
+  xlsx.lastChild.textContent = withNodes ? "results.xlsx + node details" : "results.xlsx";
   const csv = $("#download-csv");
   csv.classList.toggle("disabled", !state.runId);
-  const withNodes = state.nodeDetails && state.nodeColumns.length > 0;
-  csv.href = state.runId ? `/api/runs/${state.runId}/results.csv${withNodes ? "?nodes=true" : ""}` : "#";
-  csv.lastChild.textContent = withNodes ? "results.csv + node details" : "results.csv";
+  csv.href = state.runId ? `/api/runs/${state.runId}/results.csv${query}` : "#";
+  csv.lastChild.textContent = withNodes ? "CSV + node details" : "CSV";
   const kpiCsv = $("#download-kpis");
   kpiCsv.classList.toggle("disabled", !state.kpis);
   kpiCsv.href = state.kpis ? `/api/runs/${state.runId}/artifacts/kpis.csv` : "#";
@@ -1915,6 +1926,9 @@ async function boot() {
   });
   $("#search").addEventListener("input", (e) => { state.search = e.target.value; renderTable(); });
   $("#all-columns").addEventListener("change", (e) => { state.allColumns = e.target.checked; renderTable(); });
+  // A browser may restore a ticked checkbox after a reload: start from what is shown.
+  state.nodeDetails = $("#node-details").checked;
+  state.allColumns = $("#all-columns").checked;
   $("#node-details").addEventListener("change", (e) => { state.nodeDetails = e.target.checked; renderTable(); updateUi(); });
   $("#report-run-nodes").addEventListener("click", () => runNodeEvaluation({ stay: true }));
   $("#run-rca").addEventListener("click", runRca);

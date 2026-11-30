@@ -35,6 +35,7 @@ from synthetic_user.core.guidance import TYPED_GUIDANCE, parse_evaluation_guidan
 from synthetic_user.core.identifiers import RUN_ID_PATTERN, new_run_id
 from synthetic_user.core.loaders import parse_asset, parse_yaml_mapping
 from synthetic_user.core.spreadsheet import SPREADSHEET_SUFFIXES
+from synthetic_user.core.xlsx_writer import Sheet, write_xlsx
 from synthetic_user.metrics.custom_input import (
     CustomInputLimits,
     ParsedCustomInput,
@@ -941,9 +942,14 @@ class Workspace:
             "node_rows": node_rows(report),
         }
 
-    def results_csv_with_nodes(self, run_id: str) -> str:
-        """results.csv plus the per-question node columns (D267); the stored file is unchanged."""
+    def _result_table(
+        self, run_id: str, with_nodes: bool
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """results.csv rows / columns, plus the per-question node columns when asked (D267)."""
         data = self.results(run_id)
+        rows, columns = list(data["rows"]), list(data["columns"])
+        if not with_nodes:
+            return rows, columns
         report = self._read(run_id, NODE_EVALUATION, NodeEvaluationReport)
         if report is None:
             raise ConfigError("No node evaluation in this run: run node evaluation first")
@@ -951,9 +957,56 @@ class Workspace:
         keys = [key for key, _ in node_columns(report)]
         rows = [
             {**row, **{k: extra.get(row.get("question_id", ""), {}).get(k, "") for k in keys}}
-            for row in data["rows"]
+            for row in rows
         ]
-        return to_csv(rows, [*data["columns"], *keys])
+        return rows, [*columns, *keys]
+
+    def results_csv_with_nodes(self, run_id: str) -> str:
+        """results.csv plus the per-question node columns (D267); the stored file is unchanged."""
+        rows, columns = self._result_table(run_id, with_nodes=True)
+        return to_csv(rows, columns)
+
+    def results_workbook(self, run_id: str, *, with_nodes: bool) -> bytes:
+        """The results as an Excel workbook (D269): sheet "Results" (the results.csv columns, plus
+        the node columns when asked) and, with nodes, sheet "Node accuracy" (one row per node)."""
+        rows, columns = self._result_table(run_id, with_nodes)
+        sheets = [Sheet("Results", columns, [[row.get(c, "") for c in columns] for row in rows])]
+        report = self._read(run_id, NODE_EVALUATION, NodeEvaluationReport)
+        if with_nodes and report is not None:
+            header = [
+                "node",
+                "name",
+                "pass_rate",
+                "mean_score",
+                "runs_scored",
+                "failed_own",
+                "inherited",
+                "undecided",
+                "questions_not_run",
+                "first_failure",
+            ]
+            sheets.append(
+                Sheet(
+                    "Node accuracy",
+                    header,
+                    [
+                        [
+                            n.node,
+                            n.name,
+                            "" if n.pass_rate is None else f"{n.pass_rate:g}",
+                            "" if n.mean_score is None else f"{n.mean_score:g}",
+                            str(n.runs_scored),
+                            str(n.failed_own),
+                            str(n.inherited),
+                            str(n.inconclusive),
+                            str(n.questions_not_run),
+                            str(n.first_failure),
+                        ]
+                        for n in report.nodes
+                    ],
+                )
+            )
+        return write_xlsx(sheets)
 
     def node_catalog_text(self, run_id: str) -> str | None:
         relative = run_artifact(run_id, NODE_CATALOG)

@@ -13,7 +13,9 @@
 #   Nothing here changes the answer evaluation, its scores or results.csv.
 #
 # NODES (only these are scored; other node_runs, e.g. categorical_retrieval, are context)
-#   id:            exactly the "node" name in node_runs
+#   id:            the "node" name in node_runs (case-insensitive; "subgraph:" prefixes ignored)
+#   aliases:       other names the trace may use for the same node (optional). Trace names that
+#                  match no node are listed on the report ("Not evaluated (in traces)")
 #   code checks (no LLM; a failed one scores the run 0):
 #     allowed_values             path -> allowed values
 #     expectations               path must equal a value when a known fact holds:
@@ -163,6 +165,8 @@ nodes:
         issue of the feedback with minimal changes and introduces no new problem.
 
   - id: sql_query_validator_llm_as_judge
+    # Other names the trace may use for this node (a "subgraph:" prefix is matched anyway).
+    aliases: [sql_query_validator]
     name: SQL validator (LLM as judge)
     purpose: >-
       Judges the generated SQL against the question, schema, rules and validated mappings and

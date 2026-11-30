@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from synthetic_user.adapters.auth import LoginRequest, LoginResult
 from synthetic_user.adapters.http_json import HttpRequest, HttpResult
 from synthetic_user.core.config import load_config
+from synthetic_user.core.spreadsheet import read_rows
 from synthetic_user.web.results_csv import columns_for
 from synthetic_user.web.server import create_app
 from synthetic_user.web.workspace import Workspace
@@ -938,6 +939,12 @@ def test_node_evaluation_is_optional_and_never_changes_answer_results(client: Te
     assert nodes["rows"] == before["rows"] and nodes["kpis"] == before["kpis"]
     rca = client.post(f"/api/runs/{run_id}/rca").json()["rca"]
     assert rca["results"] and all(r["status"] == "failed" for r in rca["results"])
+    # run.log covers node evaluation and RCA like the other steps
+    log = client.get(f"/api/runs/{run_id}/artifacts/run.log").text
+    assert "step node_evaluation STARTED" in log and "step rca STARTED" in log
+    assert "NODE API" in log and "GET http://127.0.0.1:9/sessions/" in log  # the failed fetch
+    assert "NODE EVALUATION TRACE" in log and "no node trace:" in log
+    assert "RCA TRACE" in log and "not analysed: raw log unavailable" in log
 
     # with the toggle on, the Evaluate step runs node evaluation too; a new evaluation drops RCA
     again = _steps(client, run_id, "evaluate")
@@ -1014,3 +1021,28 @@ def test_node_api_is_connected_like_the_product_and_node_columns_are_opt_in(
     gone = client.delete(f"/api/runs/{run_id}/node-connection").json()["state"]
     assert gone["node_connection"] is None
     assert client.get("/api/node-api-template").status_code == 200
+
+
+def test_results_download_as_excel_with_and_without_node_details(client: TestClient) -> None:
+    run_id = _run(client)
+    client.post(f"/api/runs/{run_id}/contract", json={"url": "https://nl2sql.example.com"})
+    _steps(client, run_id, "reference", "scenarios", "questions", "execute", "evaluate")
+    plain = client.get(f"/api/runs/{run_id}/results.xlsx")
+    assert plain.status_code == 200 and plain.content[:2] == b"PK"
+    assert "spreadsheetml" in plain.headers["content-type"]
+    rows = read_rows(
+        plain.content, source_name="r.xlsx", max_rows=500, max_uncompressed_bytes=10**7
+    )
+    csv_header = client.get(f"/api/runs/{run_id}/results.csv").text.splitlines()[0].split(",")
+    assert list(rows[0].cells) == csv_header and {r.sheet for r in rows} == {"Results"}
+    # node details: refused until node evaluation ran, then node columns + a Node accuracy sheet
+    assert client.get(f"/api/runs/{run_id}/results.xlsx?nodes=true").status_code == 400
+    client.post(f"/api/runs/{run_id}/nodes", data={"enabled": "true", "node_text": NODE_INFO})
+    client.post(f"/api/runs/{run_id}/node-evaluation")
+    nodes = client.get(f"/api/runs/{run_id}/results.xlsx?nodes=true")
+    rows = read_rows(
+        nodes.content, source_name="r.xlsx", max_rows=500, max_uncompressed_bytes=10**7
+    )
+    header = next(r.cells for r in rows if r.sheet == "Results" and r.row_number == 1)
+    assert header[: len(csv_header)] == tuple(csv_header) and "node_trace" in header
+    assert any(r.sheet == "Node accuracy" and "sql_generation" in r.cells for r in rows)

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -746,6 +746,18 @@ def create_app(
         }
 
     # --- downloads -----------------------------------------------------------------------
+
+    @app.get("/api/runs/{run_id}/results.xlsx")
+    async def results_xlsx(run_id: str, nodes: bool = False) -> Response:
+        """The results as an Excel workbook (the default download, D269); ``nodes=true`` (the
+        Node details toggle) adds the node columns and a Node accuracy sheet."""
+        content = workspace.results_workbook(check_run_id(run_id), with_nodes=nodes)
+        name = f"{run_id}_results{'_nodes' if nodes else ''}.xlsx"
+        return Response(
+            content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
 
     @app.get("/api/runs/{run_id}/results.csv", response_model=None)
     async def results_csv(run_id: str, nodes: bool = False) -> FileResponse | PlainTextResponse:

@@ -125,7 +125,7 @@ def code_checks(spec: NodeSpec, run: NodeRun, ctx: CheckContext) -> list[NodeChe
             )
         )
     checks.extend(_catalog_checks(spec, doc, ctx))
-    checks.extend(_final_answer_checks(spec, doc, ctx))
+    checks.extend(_final_answer_checks(spec, run, doc, ctx))
     return checks
 
 
@@ -201,7 +201,22 @@ def _catalog_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext) -> l
     return checks
 
 
-def _final_answer_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext) -> list[NodeCheck]:
+def judged_artifact(run: NodeRun, field: str, trace: NodeTrace) -> list[str]:
+    """What a judge node judged: its own input field, else the latest earlier output of the same
+    field name (e.g. the sql_query of the SQL generation run just before the validator)."""
+    own = [str(v) for v in values_at(run_document(run), field)]
+    if own:
+        return own
+    name = field.rsplit(".", 1)[-1]
+    earlier = [
+        r for r in trace.node_runs if r.seq < run.seq and r.output.get(name) not in (None, "")
+    ]
+    return [str(max(earlier, key=lambda r: r.seq).output[name])] if earlier else []
+
+
+def _final_answer_checks(
+    spec: NodeSpec, run: NodeRun, doc: dict[str, Any], ctx: CheckContext
+) -> list[NodeCheck]:
     checks: list[NodeCheck] = []
     final = normal_artifact(ctx.final_artifact) if ctx.final_artifact else None
     evaluation = ctx.evaluation
@@ -213,13 +228,12 @@ def _final_answer_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext)
                 if result is None or result.status is not MetricStatus.SCORED:
                     continue
                 score = result.score if result.score is not None else 0.0
-                checks.append(
-                    _check(
-                        f"final_answer_metric:{metric_id}",
-                        CheckOutcome.PASSED if score >= 1 else CheckOutcome.FAILED,
-                        f"answer evaluation {metric_id} = {score:g}: {result.rationale}",
-                    )
+                check = _check(
+                    f"final_answer_metric:{metric_id}",
+                    CheckOutcome.PASSED if score >= 1 else CheckOutcome.FAILED,
+                    f"answer evaluation {metric_id} = {score:g}: {result.rationale}",
                 )
+                checks.append(check.model_copy(update={"score_cap": score}) if score < 1 else check)
     agreement = spec.verdict_agreement
     if (
         agreement is not None
@@ -231,7 +245,7 @@ def _final_answer_checks(spec: NodeSpec, doc: dict[str, Any], ctx: CheckContext)
             Verdict.FAIL,
         )
     ):
-        judged = [str(v) for v in values_at(doc, agreement.artifact_field)]
+        judged = judged_artifact(run, agreement.artifact_field, ctx.trace)
         verdicts = values_at(doc, agreement.verdict_field)
         if verdicts and any(normal_artifact(j) == final for j in judged):
             node_pass = str(verdicts[0]).strip().casefold() in {

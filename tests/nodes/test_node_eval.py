@@ -481,3 +481,56 @@ async def test_rca_selects_failures_checks_quotes_and_records_errors(
     assert "categorical_retrieval" in prompt  # node names from the session's trace
     assert prompt.count("CREATE TABLE employees") == 1  # the log is de-duplicated
     assert missing.status == "failed" and "HTTP 500" in (missing.note or "")
+
+
+async def test_subgraph_names_fallback_artifact_caps_and_node_by_node_judging(
+    app_config: AppConfig,
+    sample_reference: Reference,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    trace = _trace()
+    validator = trace["node_runs"][-1]
+    validator["node"] = "sql_postprocessing:sql_validator"  # subgraph-qualified name
+    validator["input"] = {}  # the SQL it judged is not repeated in its input
+    case = _case(sample_scenarios[0], sample_packs[0], "S1")
+    assert case.evaluation is not None
+    case.evaluation.metrics["semantic_correctness"].score = 0.5  # partly right final SQL
+    invalid = {"node_runs": [{"node": "nope", "run": 1, "score": 1, "reason": "r"}]}
+    attempts = app_config.llm.max_validation_retries + 1
+
+    def one_node(system: str, user: str) -> dict[str, Any]:
+        node = "entity_mapper" if "### entity_mapper#1" in user else "intent_classification"
+        failed = node == "entity_mapper"
+        return {
+            "node_runs": [
+                {
+                    "node": "Mapper" if failed else node,  # the display name is accepted too
+                    "run": 1,
+                    "score": 0 if failed else 1,
+                    "reason": "r",
+                    "checks": [
+                        # evidence may quote the cheat sheet, not only the node's own output
+                        {"check": "c", "outcome": "failed", "evidence": "card_transactions"}
+                    ]
+                    if failed
+                    else [],
+                }
+            ]
+        }
+
+    llm = FakeLLMClient([invalid] * attempts + [one_node, one_node])
+    evaluator = _evaluator(llm, app_config, sample_reference, {"S1": trace})
+    report = await evaluator.evaluate([case])
+
+    (question,) = report.questions
+    runs = {r.node: r for r in question.runs}
+    assert "sql_validator" in runs and "sql_validator" not in question.not_run
+    # the validator PASSed the SQL generated just before it; the answer evaluation FAILed it
+    assert report.verdict_agreement == {"sql_validator": {"false_pass": 1}}
+    # a partly right final SQL caps the generation node at 0.5 instead of 0
+    assert runs["sql_generation"].score == 0.5
+    # the combined call stayed invalid: each node was judged on its own, nothing left undecided
+    assert len(llm.calls) == attempts + 2 and question.judge_note is None
+    assert runs["intent_classification"].score == 1 and runs["entity_mapper"].score == 0
+    assert report.unmatched_nodes == {"categorical_retrieval": 1}

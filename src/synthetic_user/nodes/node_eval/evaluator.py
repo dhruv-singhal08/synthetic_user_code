@@ -71,7 +71,12 @@ from synthetic_user.models.node_eval import (
 from synthetic_user.models.question import QuestionCase
 from synthetic_user.models.reference import ReferencePack
 from synthetic_user.models.scenario import CapabilityClassification, Scenario
-from synthetic_user.nodes.node_eval.attribution import answer_failed, attribute, own_failure
+from synthetic_user.nodes.node_eval.attribution import (
+    RunFacts,
+    answer_failed,
+    attribute,
+    own_failure,
+)
 from synthetic_user.nodes.node_eval.checks import CheckContext, absent_paths, code_checks, failed
 from synthetic_user.nodes.node_eval.contract import (
     AssignedCheck,
@@ -81,6 +86,7 @@ from synthetic_user.nodes.node_eval.contract import (
     node_contract,
     question_pack,
 )
+from synthetic_user.nodes.node_eval.dates import date_facts
 from synthetic_user.nodes.node_eval.evidence import EvidenceRegistry
 from synthetic_user.nodes.node_eval.judge_prompt import (
     PROMPT_HASH,
@@ -254,6 +260,8 @@ class NodeEvaluator:
         # node id -> configured paths seen with a value in at least one run; runs per node
         self._seen_paths: dict[str, set[str]] = {}
         self._ran: Counter[str] = Counter()
+        self._date_paths: set[str] = set()  # current_date_paths found in some run (D278)
+        self._unreadable_dates: dict[str, None] = {}
 
     async def evaluate(
         self,
@@ -436,12 +444,24 @@ class NodeEvaluator:
             for node_id, runs in per_node.items()
             if contract.checks[node_id]
         ]
+        dates = date_facts(
+            trace.current_date,
+            [run for run, spec in matched if spec is not None],
+            self._catalog.current_date_paths,
+            execution.started_at,
+        )
+        self._date_paths |= dates.present
+        self._unreadable_dates.update(dict.fromkeys(dates.unreadable))
         job = _JudgeJob(
             case.question.question_id,
             self._context(case, trace, contract, schema),
             ordered,
             run_id_of,
             registry,
+            {
+                run_id_of[seq]: (given.given.isoformat(), given.path)
+                for seq, given in dates.given.items()
+            },
         )
         decisions: dict[str, RunDecisionsDraft] = {}
         notes: list[str] = []
@@ -454,7 +474,15 @@ class NodeEvaluator:
         first = next((r.node for r in results if own_failure(r)), None)
         other_nodes = sorted({run.node for run in others})
         outcome = answer_failed(execution, case.evaluation, case.scenario)
-        attribution = attribute(results, outcome, other_nodes)
+        nodes = self._catalog.nodes
+        facts = RunFacts(
+            names={n.id: n.name for n in nodes},
+            judging=frozenset(n.id for n in nodes if n.verdict_agreement is not None),
+            answering=frozenset(n.id for n in nodes if n.final_answer_metrics),
+            last_seq=last,
+            dates=dates,
+        )
+        attribution = attribute(results, outcome, other_nodes, facts)
         return QuestionNodeEvaluation(
             **base,
             trace_status=TraceStatus.OK,
@@ -468,6 +496,7 @@ class NodeEvaluator:
             attribution_note=attribution.note,
             minor_defects=attribution.minor_defects,
             review_flags=attribution.review_flags,
+            review_findings=attribution.review_findings,
         )
 
     def _note_paths(self, spec: NodeSpec, run: NodeRun) -> None:
@@ -487,6 +516,17 @@ class NodeEvaluator:
                     f"{self._ran[spec.id]} run(s): those code checks never applied (check the "
                     "field names against the node trace, or the field is always empty)"
                 )
+        paths = self._catalog.current_date_paths
+        if paths and any(self._ran.values()) and not self._date_paths:
+            out.append(
+                f"current_date_paths {', '.join(paths)}: in no node run, so the date each node "
+                "was given is not compared with the trace's current date (set the path where "
+                "the trace keeps it)"
+            )
+        out += [
+            f"{value} is not an ISO date (YYYY-MM-DD): dates not compared"
+            for value in self._unreadable_dates
+        ]
         return out
 
     # --- Node Judge -------------------------------------------------------------------------
@@ -499,7 +539,7 @@ class NodeEvaluator:
         a repair call of its own (with retry feedback); the valid ones are kept, so one bad
         decision never makes the whole judgement be generated again."""
         session = [(job.run_id_of[run.seq], run) for run in job.ordered]
-        system, user = build_judge_prompt(job.context, blocks, session, self._max_chars)
+        system, user = build_judge_prompt(job.context, blocks, session, self._max_chars, job.given)
         try:
             async with self._calls:
                 with trace_subject(f"{job.question_id} node judge"):
@@ -600,7 +640,7 @@ class NodeEvaluator:
             if run.seq < until or run.seq in judged
         ]
         part = NodeBlock(block.spec, block.checks, runs)
-        system, user = build_judge_prompt(job.context, [part], session, self._max_chars)
+        system, user = build_judge_prompt(job.context, [part], session, self._max_chars, job.given)
         async with self._calls:
             with trace_subject(f"{subject} node judge"):
                 draft = await generate_structured(
@@ -718,6 +758,8 @@ class _JudgeJob:
     ordered: Sequence[NodeRun]
     run_id_of: Mapping[int, str]
     registry: EvidenceRegistry
+    # run id -> (the date it was given as today, where) when it differs from the trace's (D278)
+    given: Mapping[str, tuple[str, str]]
 
 
 # --- scoring (code) ---------------------------------------------------------------------------

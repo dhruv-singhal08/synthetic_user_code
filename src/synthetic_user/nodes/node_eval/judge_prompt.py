@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -108,10 +108,13 @@ def build_judge_prompt(
     nodes: Sequence[NodeBlock],
     session: Sequence[tuple[str, NodeRun]],
     max_chars: int,
+    given: Mapping[str, tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     """``nodes``: the nodes to judge (every evaluated node of the question, or one); ``session``:
     (run id, run) of every node run shown, in execution order: the runs to judge are shown with
-    input and output, every other run with its output as context."""
+    input and output, every other run with its output as context. ``given``: run id -> (the
+    date it was given as today, where) for runs given another date than the trace's (D278)."""
+    given = given or {}
     judged = {item.run_id: block.spec.id for block in nodes for item in block.runs}
     node_blocks = [
         PROMPTS.text(
@@ -145,6 +148,16 @@ def build_judge_prompt(
             seq=run.seq,
             turn=run.turn,
             node_id=judged[run_id],
+            today=(
+                PROMPTS.text(
+                    "given_today",
+                    given=given[run_id][0],
+                    path=given[run_id][1],
+                    current=context.current_date,
+                )
+                if run_id in given
+                else ""
+            ),
             input=shrink_json(run.input, max_chars),
             output=shrink_json(run.output, max_chars),
         )

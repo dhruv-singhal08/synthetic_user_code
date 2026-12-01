@@ -1064,4 +1064,4 @@ def test_results_download_as_excel_with_and_without_node_details(client: TestCli
     assert header[: len(csv_header)] == tuple(csv_header) and "node_trace" in header
     assert any(r.sheet == "Node accuracy" and "sql_generation" in r.cells for r in rows)
     sheets = {r.sheet for r in rows}
-    assert {"Node requirements", "Node checks"} <= sheets  # the audit trail of node scores
+    assert {"Node requirements", "Node checks", "Node review"} <= sheets  # node score audit trail

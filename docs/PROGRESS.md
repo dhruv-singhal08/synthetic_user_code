@@ -977,3 +977,20 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   question, hover shows why, the drawer shows the note; no JS errors.
 - NOT verified: GPT-5.5's decisions on the new check texts with real traces; why the product's
   traces for Q003 / Q004 are in error (the new note will show what the trace says).
+
+## Third review: distinct counts, conflict categories, node dates (2026-12-01) - user-shared review (D278)
+
+- Files: sql/parser.py (aggregation facts), nodes/evaluator/general_prompt.py/.yaml (facts shown
+  + distinct-count rule), models/node_eval.py (ReviewFinding, current_date_paths),
+  nodes/node_eval/dates.py (new), attribution.py (categories), judge_prompt.py/.yaml ("Given
+  today"), evaluator.py, web/workspace.py (Node review sheet), web/static/app.js (chips),
+  config/products/generate_sql.nodes.yaml + node_template.yaml, app.safechain.yaml (comment),
+  tests (sql evaluation 3, node eval 10, server sheet), README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 948 passed. E2E through the web API: the false
+  validator FAIL on a passed answer -> internal_node_defect_answer_ok (exact facts), a node on
+  yesterday's date -> trace_current_date_mismatch, no warnings, 3 Node Judge calls. Browser
+  (Brave, headless): "To review" chips per category, drawer lists the findings; no JS errors.
+- NOT verified: whether GPT-5.5 as General Judge now fails the SUM(CASE) active-card count on the
+  real catalog (the facts and the rule are in its prompt; tests script the judge); the real
+  path of each node's date in the Amex traces (input.current_date assumed: a warning says so if
+  it is absent).

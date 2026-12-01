@@ -291,6 +291,9 @@ class NodeCatalog(StrictModel):
     # read when no connection was made (node information saved before D267).
     trace_api: TraceApi | None = None
     nodes: list[NodeSpec] = Field(min_length=1)
+    # Where a node run holds the date it was given as "today" (e.g. input.current_date), D278:
+    # compared exactly with the trace's current_date; a difference is a date-source mismatch.
+    current_date_paths: list[NonEmptyStr] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _unique(self) -> NodeCatalog:
@@ -438,6 +441,34 @@ class TraceStatus(StrEnum):
     UNAVAILABLE = "unavailable"  # API error / not complete / no session id
 
 
+class ReviewCategory(StrEnum):
+    """What a node / answer conflict most likely is (D278), decided by code from exact facts."""
+
+    # The run that produced the answer failed its own requirements, yet the answer passed.
+    ANSWER_EVAL_MISSED_ISSUE = "answer_eval_missed_issue"
+    # A checking node (verdict_agreement) failed, or a run a later run of the node replaced.
+    INTERNAL_NODE_DEFECT_ANSWER_OK = "internal_node_defect_answer_ok"
+    # An intermediate node failed while the answer passed: recovered later, or a judge error.
+    NODE_EVAL_POSSIBLE_FALSE_POSITIVE = "node_eval_possible_false_positive"
+    # The run was given another "today" than the trace's, or the trace's date is stale.
+    TRACE_CURRENT_DATE_MISMATCH = "trace_current_date_mismatch"
+    # Only exact code checks (allowed values, expectations, consistency) failed.
+    PRODUCT_CONTRACT_MISMATCH = "product_contract_mismatch"
+
+
+class ReviewBasis(StrEnum):
+    CODE = "code"  # exact facts: verdict agreement, dates, code checks, run order
+    NODE_JUDGE = "node_judge"  # rests on the Node Judge's decisions
+
+
+class ReviewFinding(StrictModel):
+    category: ReviewCategory
+    node: NonEmptyStr  # "node#run", or "trace" for the trace itself
+    basis: ReviewBasis
+    explanation: NonEmptyStr
+    checks: list[NonEmptyStr] = Field(default_factory=list)  # the failed checks behind it
+
+
 class QuestionNodeEvaluation(StrictModel):
     question_id: NonEmptyStr
     execution_id: NonEmptyStr
@@ -460,8 +491,10 @@ class QuestionNodeEvaluation(StrictModel):
     attribution_note: str | None = None
     # Every other own failure ("node#run (score)"): non-blocking or not tied to a failed answer.
     minor_defects: list[NonEmptyStr] = Field(default_factory=list)
-    # Conflicts for a human (e.g. the answer passed but a node scored 0).
+    # Conflicts for a human (e.g. the answer passed but a node scored 0), as text:
+    # "<category>: <explanation>" for each review finding (D278).
     review_flags: list[NonEmptyStr] = Field(default_factory=list)
+    review_findings: list[ReviewFinding] = Field(default_factory=list)
 
 
 class RequirementStat(StrictModel):

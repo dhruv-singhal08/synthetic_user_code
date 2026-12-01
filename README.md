@@ -514,10 +514,21 @@ failed questions. Off by default; it never changes the answer evaluation, its sc
    configuration warnings (a configured field never present in the traces, an unexpected
    trace contract version). A failed answer gets its *root cause node* (earliest own score-0
    run, else "unattributed" with the nodes not evaluated as candidates); other own failures
-   are *minor defects*; a passed answer with a node scoring 0 is flagged for review. Progress
-   is saved after every question (`node_evaluation.progress.json`) and an interrupted run
-   resumes. Stored in `node_evaluation.json`; the Excel download with node details adds the
-   sheets Node accuracy, Node requirements and Node checks (every decision with its evidence).
+   are *minor defects*. A passed answer with a node scoring 0 on its own becomes a *review
+   finding*, classified by code from exact facts (D278): `trace_current_date_mismatch` (the run
+   was given another "today" than the trace's), `internal_node_defect_answer_ok` (a checking
+   node's false FAIL, or a run a later run replaced), `answer_eval_missed_issue` (the run that
+   produced the answer failed its own requirements), `product_contract_mismatch` (only exact
+   code checks failed) or `node_eval_possible_false_positive`; a run capped by an answer metric
+   below 1 is no conflict. Each finding says whether it rests on exact facts or on Node Judge
+   decisions; date-source mismatches and a stale trace date are reported whatever the outcome.
+   `current_date_paths` in the node file names where a run holds the date it was given (e.g.
+   `input.current_date`): such a run is judged against its own date ("Given today" in the
+   prompt). The report shows one chip per category. Progress is saved after every question
+   (`node_evaluation.progress.json`) and an interrupted run resumes. Stored in
+   `node_evaluation.json`; the Excel download with node details adds the sheets Node accuracy,
+   Node requirements, Node checks (every decision with its evidence) and Node review (one row
+   per review finding).
 3. **Run RCA** (report page) analyses each failed, errored / timed out, or unanswered supported
    question from its raw log (repeated long text de-duplicated, then bounded with a cut note):
    causal chain from the node where it began, each step with an exact log quote, owner

@@ -972,8 +972,9 @@ class Workspace:
     def results_workbook(self, run_id: str, *, with_nodes: bool) -> bytes:
         """The results as an Excel workbook (D269): sheet "Results" (the results.csv columns, plus
         the node columns when asked) and, with nodes, sheets "Node accuracy" (one row per node),
-        "Node requirements" (per requirement counts) and "Node checks" (every decided check of
-        every node run with its evidence: the audit trail of each node score, D274)."""
+        "Node requirements" (per requirement counts), "Node checks" (every decided check of
+        every node run with its evidence: the audit trail of each node score, D274) and "Node
+        review" (one row per review finding, D278)."""
         rows, columns = self._result_table(run_id, with_nodes)
         sheets = [Sheet("Results", columns, [[row.get(c, "") for c in columns] for row in rows])]
         report = self._read(run_id, NODE_EVALUATION, NodeEvaluationReport)
@@ -1013,6 +1014,7 @@ class Workspace:
             )
             sheets.append(_requirement_sheet(report))
             sheets.append(_node_check_sheet(report))
+            sheets.append(_review_sheet(report))
         return write_xlsx(sheets)
 
     def node_catalog_text(self, run_id: str) -> str | None:
@@ -1129,6 +1131,29 @@ def _requirement_sheet(report: NodeEvaluationReport) -> Sheet:
             ]
             for n in report.nodes
             for q in n.requirements
+        ],
+    )
+
+
+def _review_sheet(report: NodeEvaluationReport) -> Sheet:
+    """One row per review finding (D278): node / answer conflicts and date-source problems."""
+    header = ["question_id", "answer_failed", "category", "node", "basis", "checks"]
+    header.append("explanation")
+    return Sheet(
+        "Node review",
+        header,
+        [
+            [
+                q.question_id,
+                "" if q.answer_failed is None else str(q.answer_failed).lower(),
+                f.category.value,
+                f.node,
+                f.basis.value,
+                ", ".join(f.checks),
+                f.explanation,
+            ]
+            for q in report.questions
+            for f in q.review_findings
         ],
     )
 

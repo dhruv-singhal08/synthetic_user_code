@@ -471,6 +471,12 @@ def _sql_view(index: int, item: SqlEvidence) -> dict[str, Any]:
             },
         }
     )
+    if len(s.aggregation_facts) == len(s.aggregations):
+        # D278: each aggregation with its exact facts (function, DISTINCT, counts rows, columns)
+        view["aggregations"] = [
+            {**entry, **fact.model_dump(mode="json", exclude={"expr"})}
+            for entry, fact in zip(view["aggregations"], s.aggregation_facts, strict=True)
+        ]
     return view
 
 

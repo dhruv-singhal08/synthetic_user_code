@@ -1067,6 +1067,9 @@ def _insights_trace(
     candidates: dict[str, list[str]],
     sql: str,
     query_type: str = "direct_query",
+    current_date: str = "2026-11-25",
+    node_dates: dict[str, str] | None = None,
+    validator: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One session of the Insights agent as its trace API returns it: R1 intent, R2 toxicity,
     R3 table selection, R4 entity mapper, R5 categorical retrieval (context only), R6 entity
@@ -1126,13 +1129,18 @@ def _insights_trace(
             },
         ),
         ("sql_generation", {"input": utterance}, {"sql_query": sql}),
-        (VALIDATOR, {"sql_query": sql}, {"verdict": "PASS", "issues": [], "rewritten_query": None}),
+        (
+            VALIDATOR,
+            {"sql_query": sql},
+            validator or {"verdict": "PASS", "issues": [], "rewritten_query": None},
+        ),
     ]
+    dated = node_dates or {}
     return {
         "contract_version": "1.0",
         "session_id": "S1",
         "status": "complete",
-        "current_date": "2026-11-25",
+        "current_date": current_date,
         "turns": [{"turn": 1, "kind": "question", "text": utterance}],
         "final": {"response_type": "sql", "response": sql, "turn": 1},
         "retrieved_schemas": [
@@ -1151,6 +1159,7 @@ def _insights_trace(
         "node_runs": [
             {**run, "seq": seq, "node": node, "output": output}
             | ({"input": given} if given is not None else {})
+            | ({"input": {**(given or {}), "current_date": dated[node]}} if node in dated else {})
             for seq, (node, given, output) in enumerate(steps, start=1)
         ],
     }
@@ -1582,7 +1591,12 @@ def test_the_answer_evaluation_parser_accepts_join_without_on(app_config: AppCon
     [
         ("passed", 1.0, None),
         # a judge that still calls it invalid: the passed answer is flagged with the check
-        ("failed", 0.0, "the answer passed but sql_generation#1 scored 0 on its own (SG-5 failed)"),
+        (
+            "failed",
+            0.0,
+            "answer_eval_missed_issue: Final answer passed, but SQL generation, whose last run "
+            "produced the answer, failed SG-5",
+        ),
     ],
     ids=["valid-cross-join", "flagged-for-review"],
 )
@@ -1758,3 +1772,271 @@ async def test_a_trace_in_error_is_asked_again_then_reported_and_left_out(
     assert kpi["context_retrieval"].runs_scored == 1
     assert kpi["context_retrieval"].questions_not_run == 0
     assert node_rows(report)["Q_001"]["node_trace"] == f"unavailable: {note}"
+
+
+# --- third review (D278): passed-answer conflicts by category, the date each run was given -----
+
+VALIDATOR_FALSE_FAIL = {
+    "verdict": "FAIL",
+    "issues": [
+        {
+            "severity": "MAJOR",
+            "category": "syntax",
+            "description": "JOIN params p without ON is invalid",
+        }
+    ],
+    "rewritten_query": None,
+}
+
+
+async def _insights_report(
+    settings: AppConfig,
+    scenario: Scenario,
+    pack: ReferencePack,
+    script: Script,
+    *,
+    verdict: str = "pass",
+    metrics: dict[str, float] | None = None,
+    llm: FakeLLMClient | None = None,
+    **trace: Any,
+) -> tuple[Any, FakeLLMClient]:
+    """The Insights question judged with ``script`` on a trace built from ``trace`` options."""
+    options: dict[str, Any] = {
+        "tables": INSIGHTS_TABLES,
+        "entities": INSIGHTS_ENTITIES,
+        "candidates": INSIGHTS_CANDIDATES,
+        "sql": INSIGHTS_SQL,
+        **trace,
+    }
+    llm = llm or _llm(_judge(script))
+    case = _case(
+        scenario,
+        pack,
+        "S1",
+        verdict,
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics=metrics or ANSWER_PASSED,
+    )
+    evaluator = _insights_evaluator(llm, settings, _insights_trace(INSIGHTS_QUESTION, **options))
+    return await evaluator.evaluate([case]), llm
+
+
+@pytest.mark.parametrize(
+    ("script", "trace", "metrics", "category", "basis", "node", "starts"),
+    [
+        (  # the validator FAILed SQL the answer evaluation passed: its own defect
+            {(VALIDATOR, "SV-1"): ("failed", ["R8.output.issues[0]"], None)},
+            {"validator": VALIDATOR_FALSE_FAIL},
+            None,
+            "internal_node_defect_answer_ok",
+            "code",
+            f"{VALIDATOR}#1",
+            "Final answer passed, but the internal SQL validator (LLM as judge) raised a false "
+            "blocking issue (verdict FAIL; verdict_agreement, SV-1 failed): a node quality "
+            "problem, not a final-answer failure.",
+        ),
+        (  # the SQL the product returned breaks a table rule the answer evaluation let pass
+            {("sql_generation", "SG-4"): ("failed", ["R7.output.sql_query"], None)},
+            {},
+            None,
+            "answer_eval_missed_issue",
+            "node_judge",
+            "sql_generation#1",
+            "Final answer passed, but SQL generation, whose last run produced the answer, "
+            "failed SG-4",
+        ),
+        (  # an intermediate node failed and the product still answered right
+            {("entity_validation", "EV-1"): ("failed", ["R6.output.validation_status"], None)},
+            {},
+            None,
+            "node_eval_possible_false_positive",
+            "node_judge",
+            "entity_validation#1",
+            "Final answer passed, but Entity validation failed EV-1: either a real internal "
+            "defect later steps recovered from, or a Node Judge error",
+        ),
+        (  # an exact value of the node file the product no longer uses
+            {},
+            {"query_type": "hybrid_query"},
+            None,
+            "product_contract_mismatch",
+            "code",
+            "intent_classification#1",
+            "Final answer passed, but Intent classification's output breaks exact values of "
+            "the node instructions (allowed_values:output.query_type)",
+        ),
+        (  # the answer evaluation scored rules adherence 0.5 too: no conflict to review
+            {("sql_generation", "SG-4"): ("failed", ["R7.output.sql_query"], None)},
+            {},
+            {**ANSWER_PASSED, "rules_adherence": 0.5},
+            None,
+            None,
+            None,
+            None,
+        ),
+    ],
+    ids=["validator-false-fail", "answer-eval-missed", "intermediate", "contract", "capped"],
+)
+async def test_passed_answer_conflicts_are_categorized(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+    script: Script,
+    trace: dict[str, Any],
+    metrics: dict[str, float] | None,
+    category: str | None,
+    basis: str | None,
+    node: str | None,
+    starts: str | None,
+) -> None:
+    report, _ = await _insights_report(
+        app_config, sample_scenarios[0], sample_packs[0], script, metrics=metrics, **trace
+    )
+    (question,) = report.questions
+    assert question.answer_failed is False and question.root_cause_node is None
+    if category is None:
+        assert question.review_findings == [] and question.review_flags == []
+        return
+    (finding,) = question.review_findings
+    assert (finding.category.value, finding.basis.value, finding.node) == (category, basis, node)
+    assert finding.explanation.startswith(starts or "")
+    assert question.review_flags == [f"{category}: {finding.explanation}"]
+    assert node_rows(report)["Q_001"]["node_review"] == question.review_flags[0]
+
+
+async def test_a_validator_false_pass_on_a_failed_answer_stays_its_failure(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    script: Script = {("sql_generation", "SG-4"): ("failed", ["R7.output.sql_query"], None)}
+    report, _ = await _insights_report(
+        app_config,
+        sample_scenarios[0],
+        sample_packs[0],
+        script,
+        verdict="fail",
+        metrics={**ANSWER_PASSED, "semantic_correctness": 0.0},
+    )
+    (question,) = report.questions
+    validator = next(r for r in question.runs if r.node == VALIDATOR)
+    assert validator.score == 0 and report.verdict_agreement == {VALIDATOR: {"false_pass": 1}}
+    assert question.root_cause_node == "sql_generation" and question.review_findings == []
+
+
+async def test_entity_validation_approving_the_wrong_region_column_stays_blocking(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    script: Script = {
+        # North America approved on the merchant's region, not the card's region
+        ("entity_validation", "EV-3"): (
+            "failed",
+            ["R6.output.approved_mappings[0].mappings[0].column"],
+            None,
+        ),
+    }
+    report, _ = await _insights_report(
+        app_config,
+        sample_scenarios[0],
+        sample_packs[0],
+        script,
+        verdict="fail",
+        metrics={**ANSWER_PASSED, "semantic_correctness": 0.0},
+    )
+    (question,) = report.questions
+    validation = next(r for r in question.runs if r.node == "entity_validation")
+    assert validation.score == 0
+    assert validation.reason.startswith("Score 0: EV-3 failed (blocking)")
+    assert question.root_cause_node == "entity_validation"
+
+
+@pytest.mark.parametrize("aligned", [False, True], ids=["node-given-another-date", "aligned"])
+async def test_a_run_given_another_today_is_judged_on_it_and_reported(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+    aligned: bool,
+) -> None:
+    # the question was asked on 2026-11-26 (UTC); the trace says the product's today is that day
+    today = "2026-11-26"
+    dates = {node: today for node in ("intent_classification", "entity_mapper", "sql_generation")}
+    dates["entity_validation"] = today if aligned else "2026-11-25"
+    script: Script = {
+        # "last month" resolved from the date the node was given
+        ("entity_validation", "EV-1"): ("failed", ["R6.output.validation_status"], None),
+    }
+    report, llm = await _insights_report(
+        app_config,
+        sample_scenarios[0],
+        sample_packs[0],
+        script,
+        current_date=today,
+        node_dates=dates,
+    )
+    (question,) = report.questions
+    prompt = llm.calls[0].user
+    marker = (
+        "Given today: 2026-11-25 (input.current_date), not the product's current date "
+        "2026-11-26: judge this run's date windows against 2026-11-25.\nInput: "
+    )
+    assert report.config_warnings == []  # the configured path is in the runs
+    if aligned:
+        assert "Given today:" not in prompt
+        assert [f.category.value for f in question.review_findings] == [
+            "node_eval_possible_false_positive"
+        ]
+        return
+    # the marker sits right above the entity validation run's input, and only there
+    assert prompt.count("Given today:") == 1
+    assert prompt.split(marker, 1)[0].rsplit("### ", 1)[1].startswith("R6 · entity_validation#1")
+    (finding,) = question.review_findings
+    assert finding.category.value == "trace_current_date_mismatch"
+    assert (finding.node, finding.basis.value, finding.checks) == (
+        "entity_validation#1",
+        "code",
+        ["EV-1"],
+    )
+    assert finding.explanation == (
+        "entity_validation#1 (R6) was given 2026-11-25 as today (input.current_date) while the "
+        "trace's current date is 2026-11-26: its date windows follow 2026-11-25. A product "
+        "date-source mismatch, not a node error by itself; the answer passed and its failed "
+        "checks (EV-1) may come from it."
+    )
+
+
+async def test_a_stale_trace_date_and_unreadable_or_missing_dates_are_reported(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    report, _ = await _insights_report(
+        app_config,
+        sample_scenarios[0],
+        sample_packs[0],
+        {},
+        current_date="2026-11-01",  # asked on 2026-11-26
+        node_dates={"entity_mapper": "30/11/2026"},
+    )
+    (question,) = report.questions
+    (stale,) = question.review_findings
+    assert (stale.category.value, stale.node, stale.basis.value) == (
+        "trace_current_date_mismatch",
+        "trace",
+        "code",
+    )
+    assert stale.explanation.startswith(
+        "the trace's current date 2026-11-01 is 25 days from when the question was asked "
+        "(2026-11-26 00:00 UTC), more than any time-zone difference"
+    )
+    assert report.config_warnings == [
+        "input.current_date = '30/11/2026' is not an ISO date (YYYY-MM-DD): dates not compared"
+    ]
+    # no run holds the configured path: the comparison is reported as not done
+    missing, _ = await _insights_report(app_config, sample_scenarios[0], sample_packs[0], {})
+    assert missing.config_warnings == [
+        "current_date_paths input.current_date: in no node run, so the date each node was given "
+        "is not compared with the trace's current date (set the path where the trace keeps it)"
+    ]

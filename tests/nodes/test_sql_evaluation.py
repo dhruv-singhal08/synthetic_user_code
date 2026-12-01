@@ -45,6 +45,7 @@ from synthetic_user.nodes.evaluator import EvaluationCase, Evaluator
 from synthetic_user.nodes.question.context import fixed_context
 from synthetic_user.references.loader import load_reference
 from synthetic_user.references.pack import build_pack
+from synthetic_user.sql.parser import SqlglotParser
 from synthetic_user.web.results_csv import build_rows
 from tests_support import checks_for, failed_check, goal_for
 
@@ -822,3 +823,62 @@ async def test_document_and_ungrounded_runs_have_no_catalog_step(
     assert "SQL analysis" in llm.calls[0].user
     assert "Catalog reconciliation" not in llm.calls[0].user
     assert result.reference_checks is None
+
+
+# --- aggregation facts (D278): a row count is never read as a distinct count -----------------
+
+ACCOUNTS_PACK = {
+    "tables": [
+        {
+            "table": "v_lpc_details",
+            "columns": ["acct_id", "mkt_cd", "net_lpc_charge_usd_am", "bill_cycle_yr_mo_no"],
+            "why": "accounts charged a late payment fee, one row per account and billing cycle",
+        }
+    ]
+}
+ROW_COUNT_SQL = (
+    "SELECT mkt_cd, SUM(CASE WHEN net_lpc_charge_usd_am > 0 THEN 1 ELSE 0 END) AS accounts "
+    "FROM gcsinsight.v_lpc_details WHERE bill_cycle_yr_mo_no BETWEEN 202501 AND 202512 "
+    "GROUP BY mkt_cd"
+)
+DISTINCT_SQL = (
+    "SELECT mkt_cd, COUNT(DISTINCT CASE WHEN net_lpc_charge_usd_am > 0 THEN acct_id END) AS "
+    "accounts FROM gcsinsight.v_lpc_details WHERE bill_cycle_yr_mo_no BETWEEN 202501 AND 202512 "
+    "GROUP BY mkt_cd"
+)
+
+
+def test_aggregation_facts_tell_row_counts_from_distinct_counts() -> None:
+    parser = SqlglotParser()
+    (rows,) = parser.parse(ROW_COUNT_SQL, dialect=None).aggregation_facts
+    assert (rows.function, rows.distinct, rows.counts_rows) == ("SUM", False, True)
+    (accounts,) = parser.parse(DISTINCT_SQL, dialect=None).aggregation_facts
+    assert (accounts.function, accounts.distinct, accounts.counts_rows) == ("COUNT", True, False)
+    assert accounts.columns == ["acct_id", "net_lpc_charge_usd_am"]  # as written: unqualified
+    star, sums = parser.parse("SELECT COUNT(*), SUM(amount) FROM t", dialect=None).aggregation_facts
+    assert star.counts_rows and not sums.counts_rows  # a sum of values counts nothing
+
+
+@pytest.mark.parametrize(
+    ("sql", "distinct", "counts_rows"),
+    [(ROW_COUNT_SQL, "false", "true"), (DISTINCT_SQL, "true", "false")],
+    ids=["sum-of-case-counts-rows", "count-distinct-accounts"],
+)
+async def test_the_general_judge_sees_whether_an_aggregation_is_distinct(
+    app_config: AppConfig,
+    sample_product: ProductDescription,
+    reference: Reference,
+    sql: str,
+    distinct: str,
+    counts_rows: str,
+) -> None:
+    result, llm = await evaluate(
+        app_config, sample_product, reference, sql, [judge()], pack_draft=ACCOUNTS_PACK
+    )
+    user = llm.calls[0].user
+    aggregations = user.split('"aggregations": [', 1)[1].split("]", 1)[0]
+    assert f'"distinct": {distinct}' in aggregations
+    assert f'"counts_rows": {counts_rows}' in aggregations
+    assert '"id": "SQL:1:AGGREGATION:1"' in aggregations
+    assert "counts distinct values unless one of its aggregations shows distinct: true" in user
+    assert result.evaluation_status.value == "evaluated"

@@ -131,6 +131,14 @@ section_sql: |
 
   SQL analysis (parser output; supporting evidence only - the judgement is yours). Base
   identifiers exclude CTE names, output aliases and functions. ${dialect}
+  Each aggregation lists exact facts from the parse: function, distinct (DISTINCT inside the
+  call), counts_rows (COUNT(*), COUNT(constant), or SUM of a CASE / IF of 0 and 1: it counts
+  matching rows) and the columns it reads. When the question, a success criterion, the cheat
+  sheet or an applicable rule defines a measure as a count of distinct entities (e.g. distinct
+  accounts or cards), an aggregation with distinct false counts rows, not those entities,
+  unless the evidence shows one row per entity: that is a defect of the requested result (and
+  a rule violation when a rule defines the measure), reported with a finding. Never state that
+  the SQL counts distinct values unless one of its aggregations shows distinct: true.
   ${sql}
 
 section_tool_trace: |

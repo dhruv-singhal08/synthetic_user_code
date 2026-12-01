@@ -3,7 +3,8 @@
 ``SqlParser`` is the interface; ``SqlglotParser`` is the default implementation. The parser
 extracts base tables, base columns (aliases resolved per scope), CTE names, output aliases,
 functions, joins with predicates and their equality join keys (resolved to base tables),
-filters, projections, aggregations, grouping, ordering and limits, the columns compared with a
+filters, projections, aggregations (each with exact facts: function, DISTINCT, whether it counts
+rows, the columns it reads - D278), grouping, ordering and limits, the columns compared with a
 text value (D261), and keeps the raw SQL. Base
 database identifiers are kept apart from CTE names, output aliases and functions so Schema
 Faithfulness never compares those. Identifier validity is decided elsewhere, against the
@@ -45,6 +46,19 @@ class SqlValueFilter(StrictModel):
     values: list[NonEmptyStr] = Field(default_factory=list)  # the literals as written
 
 
+class SqlAggregation(StrictModel):
+    """One aggregate call with the facts a reader can misjudge (D278): a judge once read
+    ``SUM(CASE WHEN ... THEN 1 ELSE 0 END)`` as a distinct count of accounts."""
+
+    expr: NonEmptyStr
+    function: NonEmptyStr  # COUNT, SUM, AVG, ...
+    distinct: bool  # DISTINCT inside the call: COUNT(DISTINCT x)
+    # COUNT(*), COUNT(<constant>), or SUM of a CASE / IF whose results are only 0, 1 or NULL:
+    # it counts (matching) rows, not distinct values.
+    counts_rows: bool
+    columns: list[NonEmptyStr] = Field(default_factory=list)  # base table.column when resolved
+
+
 class SqlJoin(StrictModel):
     kind: NonEmptyStr  # e.g. "JOIN", "LEFT JOIN"
     target: NonEmptyStr  # the joined table / derived source as written
@@ -76,6 +90,8 @@ class SqlStructure(StrictModel):
     filters: list[NonEmptyStr] = Field(default_factory=list)
     projections: list[NonEmptyStr] = Field(default_factory=list)
     aggregations: list[NonEmptyStr] = Field(default_factory=list)
+    # The same aggregations, in the same order, with their facts (empty in older artifacts).
+    aggregation_facts: list[SqlAggregation] = Field(default_factory=list)
     group_by: list[NonEmptyStr] = Field(default_factory=list)
     order_by: list[NonEmptyStr] = Field(default_factory=list)
     limits: list[NonEmptyStr] = Field(default_factory=list)
@@ -148,6 +164,29 @@ def _single_column(side: Any, exp: Any) -> Any:
     return None
 
 
+def _counts_rows(func: Any, exp: Any) -> bool:
+    """COUNT(*) / COUNT(<constant>), or SUM over a CASE / IF whose every result is the number 0
+    or 1 (or NULL): each row adds a constant, so it counts rows meeting the condition."""
+    inner = func.this
+    if isinstance(func, exp.Count):
+        return inner is None or isinstance(inner, exp.Star | exp.Literal)
+    if not isinstance(func, exp.Sum):
+        return False
+    if isinstance(inner, exp.Case):
+        results = [branch.args.get("true") for branch in inner.args.get("ifs") or []]
+        results.append(inner.args.get("default"))
+    elif isinstance(inner, exp.If):
+        results = [inner.args.get("true"), inner.args.get("false")]
+    else:
+        return False
+    return all(
+        r is None
+        or isinstance(r, exp.Null)
+        or (isinstance(r, exp.Literal) and not r.is_string and str(r.this) in ("0", "1"))
+        for r in results
+    )
+
+
 class _Collector:
     def __init__(self, dialect: str | None) -> None:
         self.dialect = dialect
@@ -161,7 +200,7 @@ class _Collector:
         self.join_keys: list[SqlJoinKey] = []
         self.filters: list[str] = []
         self.projections: list[str] = []
-        self.aggregations: dict[str, None] = {}
+        self.aggregations: dict[str, SqlAggregation] = {}
         self.group_by: list[str] = []
         self.order_by: list[str] = []
         self.limits: list[str] = []
@@ -215,9 +254,25 @@ class _Collector:
             if name:
                 self.functions[str(name).upper()] = None
             if isinstance(func, exp.AggFunc):
-                self.aggregations[self.sql(func)] = None
+                self.aggregations.setdefault(self.sql(func), self._aggregation(func, exp))
         self._resolve_columns(statement, exp)
         self._value_filters(statement, exp)
+
+    def _aggregation(self, func: Any, exp: Any) -> SqlAggregation:
+        inner = func.this
+        distinct = isinstance(inner, exp.Distinct)
+        columns: dict[str, None] = {}
+        for column in func.find_all(exp.Column):
+            ref = self._base_ref(column)
+            name = f"{ref.table}.{ref.column}" if ref is not None and ref.table else None
+            columns[name or self.sql(column)] = None
+        return SqlAggregation(
+            expr=self.sql(func),
+            function=str(func.sql_name()).upper(),
+            distinct=distinct,
+            counts_rows=not distinct and _counts_rows(func, exp),
+            columns=list(columns),
+        )
 
     def _join_keys(self, on: Any, exp: Any) -> None:
         """``a.x = b.y`` equalities between columns of base tables (CTE / derived sides and
@@ -357,6 +412,7 @@ class _Collector:
             filters=self.filters,
             projections=self.projections,
             aggregations=list(self.aggregations),
+            aggregation_facts=list(self.aggregations.values()),
             group_by=self.group_by,
             order_by=self.order_by,
             limits=self.limits,

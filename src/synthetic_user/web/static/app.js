@@ -646,12 +646,28 @@ function renderNodes() {
     chip.addEventListener("click", () => filterToQuestions(unattributed.map((q) => q.question_id), "failed answers with no root-cause node"));
     chips.push(chip);
   }
-  if (flagged.length) {
-    const chip = el("button", { class: "chip issues-warn", type: "button", title: flagged.map((q) => `${q.question_id}: ${q.review_flags.join("; ")}`).join("\n"), text: `Needs review · ${flagged.length}` });
-    chip.addEventListener("click", () => filterToQuestions(flagged.map((q) => q.question_id), "node / answer conflicts to review"));
-    chips.push(chip);
+  // Node / answer conflicts and date-source problems to review, one chip per category (D278);
+  // a report written before D278 has only the text flags: one "Needs review" chip.
+  const review = [];
+  const byCategory = {};
+  for (const q of traced) for (const f of q.review_findings || []) (byCategory[f.category] ||= []).push([q.question_id, f]);
+  for (const [category, items] of Object.entries(byCategory)) {
+    const [label, hint] = REVIEW_LABELS[category] || [category, ""];
+    const ids = [...new Set(items.map(([id]) => id))];
+    const chip = el("button", { class: "chip issues-warn", type: "button", title: `${hint}\n\n${items.map(([id, f]) => `${id} · ${f.node} (${f.basis === "code" ? "exact facts" : "Node Judge decisions"}): ${f.explanation}`).join("\n")}`, text: `${label} · ${ids.length}` });
+    chip.addEventListener("click", () => filterToQuestions(ids, label.toLowerCase()));
+    review.push(chip);
   }
-  $("#node-starts").replaceChildren(...(chips.length ? [el("span", { text: "Root cause of failed answers:" }), ...chips] : []));
+  const legacy = flagged.filter((q) => !(q.review_findings || []).length);
+  if (legacy.length) {
+    const chip = el("button", { class: "chip issues-warn", type: "button", title: legacy.map((q) => `${q.question_id}: ${q.review_flags.join("; ")}`).join("\n"), text: `Needs review · ${legacy.length}` });
+    chip.addEventListener("click", () => filterToQuestions(legacy.map((q) => q.question_id), "node / answer conflicts to review"));
+    review.push(chip);
+  }
+  $("#node-starts").replaceChildren(
+    ...(chips.length ? [el("span", { text: "Root cause of failed answers:" }), ...chips] : []),
+    ...(review.length ? [el("span", { text: "To review:" }), ...review] : []),
+  );
   // Most failed requirement of a node (own failures): its id, count and text (D274).
   const topReason = (node) => {
     const counts = {}; const texts = {};
@@ -762,7 +778,9 @@ function nodeSections(questionId) {
     const body = q.trace_status !== "ok" ? [callout("warn", "No node trace: not judged.", q.trace_note || "")]
       : [kvList([["Answer", answer], ["Root cause node", q.root_cause_node || q.attribution_note || "—"],
         ["Minor node defects", (q.minor_defects || []).join(", ") || "—"],
-        ...((q.review_flags || []).length ? [["Needs review", q.review_flags.join("; ")]] : []),
+        ...((q.review_findings || []).length
+          ? [["Needs review", q.review_findings.map((f) => `${(REVIEW_LABELS[f.category] || [f.category])[0]} · ${f.node}: ${f.explanation}`).join("\n")]]
+          : (q.review_flags || []).length ? [["Needs review", q.review_flags.join("; ")]] : []),
         ["Did not run", q.not_run.join(", ") || "—"], ...(q.judge_note ? [["Node Judge", q.judge_note]] : [])]),
         ...q.runs.map(nodeRunDetails)];
     out.push(section("Node evaluation", ...body));
@@ -1490,6 +1508,15 @@ function issueCard(category, entries) {
     el("div", { class: "issue-foot" }, el("span", { text: `${plural(bugs.length, "bug")} · ${plural(category.questionIds.length, "affected question")}` })),
     view);
 }
+
+// Review finding categories (D278): chip label and what the category means.
+const REVIEW_LABELS = {
+  answer_eval_missed_issue: ["Answer evaluation may have missed an issue", "The run that produced the answer failed its own requirements, yet the answer passed: compare the answer evaluation with the node's failed checks."],
+  internal_node_defect_answer_ok: ["Internal node defect, answer OK", "A checking node raised a false issue (or a run the product later replaced failed); the final answer was right: a node quality problem."],
+  node_eval_possible_false_positive: ["Node failed, answer OK: check the judgement", "An intermediate node failed while the answer passed: either a real defect later steps recovered from, or a Node Judge error."],
+  trace_current_date_mismatch: ["Date source mismatch", "A node was given another 'today' than the trace's current date, or the trace's date is stale: date windows differ for that reason."],
+  product_contract_mismatch: ["Node file vs product mismatch", "Only exact values of the node instructions failed: the product or the node file changed."],
+};
 
 function filterToQuestions(ids, label) {
   state.filterIds = new Set(ids);

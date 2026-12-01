@@ -69,6 +69,10 @@ user: |
     shown, decide unresolved.
   - A requirement's own check text says what counts as passed, failed and not applicable for it
     (e.g. other ways an item may be represented); follow it.
+  - Dates: judge a date window (last month, last N complete months, year to date) against the
+    current date the run used. A run marked "Given today" was given another date than the
+    product's current date in QUESTION CONTEXT: judge it against the date it was given; code
+    reports the difference as a date-source mismatch, so it is not this node's failure.
   - A value ending in "…[... not shown]" was shortened for this prompt: decide unresolved if the
     hidden part could matter.
   - observations: defects you notice that no requirement covers (optional; not scored).
@@ -113,8 +117,11 @@ node_block: |
   ${code_checks}
 judged_run: |
   ### ${run_id} · ${run_key} (step ${seq}, turn ${turn}) · judge for ${node_id}
-  Input: ${input}
+  ${today}Input: ${input}
   Output: ${output}
+# D278: shown above a judged run's input when it was given another "today" (code fact).
+given_today: |
+  Given today: ${given} (${path}), not the product's current date ${current}: judge this run's date windows against ${given}.
 context_run: |
   ### ${run_id} · ${run_key} (step ${seq}, turn ${turn}) · context
   Output: ${output}

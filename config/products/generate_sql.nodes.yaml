@@ -58,6 +58,13 @@
 
 product: insights_nl2sql
 
+# Where a node run holds the date it was given as "today" (D278). Each is compared exactly with
+# the trace's current_date: a run given another date (e.g. a node on UTC while the trace is on
+# local time) is judged against its own date and reported as trace_current_date_mismatch, not
+# as the node's error. A path found in no run is reported as a warning: set it to where the
+# trace keeps the date each node received.
+current_date_paths: [input.current_date]
+
 nodes:
   - id: intent_classification
     name: Intent classification
@@ -341,7 +348,8 @@ nodes:
           and columns of the retrieved schema; when an entity is mapped to several columns but
           the user's term clearly means one, the mapping is corrected instead of asking. The
           categorical_values of a mapping are candidates, not the final filter value: other
-          candidates beside the matching one are not a defect. failed only for a wrong column,
+          candidates beside the matching one are not a defect. failed only for a wrong column
+          (e.g. the merchant's region approved where the question means the card's region),
           an approved entity that no retrieved value matches, or a correction to a value that
           contradicts the user's term; unresolved when candidate lists are the only reason for
           concern.
@@ -509,7 +517,8 @@ nodes:
           SQL it saw. False alarms include: a cg_id filter claimed missing while present, the
           cg_id column claimed absent, YYYYMM billing-month period filters, a column claimed
           absent that the schema has, JOIN without ON claimed invalid (a valid cross join in
-          SingleStore).
+          SingleStore), top N and bottom N chosen independently called overlapping (separate
+          rankings are the normal reading unless the user asked for disjoint sets).
       - id: SV-2
         severity: blocking
         check: >-

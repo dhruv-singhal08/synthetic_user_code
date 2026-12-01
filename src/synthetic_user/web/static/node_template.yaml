@@ -91,13 +91,23 @@ nodes:
           list, aggregate, compute, or reasoning about the data); non_data_query for FAQs,
           navigation, product questions and topics unrelated to the commercial transactions
           domain; broad_query for greetings, farewells and small talk.
+      # The product prompt's own examples label a cause / driver question that also names data
+      # ("which demographics show the highest cancellation rates and why", "what is driving the
+      # increase in cost per mile") reasoning_query, while its rule says combination_query for
+      # data AND interpretation: both labels follow the prompt for such a question (D277).
       - id: IC-3
         severity: blocking
         check: >-
           query_type (data_query only, else NA): direct_query for retrieval / aggregation only;
           reasoning_query for why / what if / recommend / predict / strategy WITHOUT asking for
           specific data; combination_query when it asks for data AND interpretation,
-          recommendation or analysis.
+          recommendation or analysis. For a cause or driver question whose data cuts serve the
+          explanation (what caused / why did / what is driving X, check it by A, B and C), the
+          product's own examples support both reasoning_query and combination_query: either
+          passes. failed only for a label no reading of the prompt supports: direct_query for a
+          question that asks why / recommend / predict, reasoning_query or combination_query
+          for a plain data request, reasoning_query for a request whose data part stands on its
+          own (e.g. show the spend trend and highlight anomalies).
       - id: IC-4
         severity: blocking
         conditional: true
@@ -208,12 +218,21 @@ nodes:
           domain, category or basis word that the selected tables, a metric, a calculated field
           or a table rule already encodes (e.g. "lodging" when the lodging table is selected)
           need not be a separate entity.
+      # A label matters only through what it does to later steps: a concrete value labeled
+      # dimension is not looked up as a categorical value (D277).
       - id: EM-2
         severity: minor
         check: >-
-          entity_type is right: categorical_filter only for a concrete value written in the
-          question (e.g. "UK", "Delta"); concept words such as market, merchant, category or
-          region are dimensions.
+          entity_type creates no material risk for later steps (judged from this run's output,
+          not from what later runs did). failed only when a label puts the result at risk: a
+          concrete value the user named that must filter a column (e.g. "UK", "Delta",
+          "Corporate Card") is not labeled categorical_filter, so it would not be looked up;
+          a concept word (market, merchant, category, region) is labeled categorical_filter;
+          or the label leads to a wrong table, column or value, or to a needless
+          clarification. Not a failure: a domain, category, basis, currency, program or scope
+          term (e.g. commercial card program, restaurants, lodging, airline, USD) labeled
+          dimension or categorical_filter when the selected tables, a metric, a calculated
+          field or a table rule encodes it; note such a harmless label as an observation.
       - id: EM-3
         severity: blocking
         check: >-
@@ -370,7 +389,8 @@ nodes:
         severity: blocking
         check: >-
           Uses the validated / approved mappings (table and column for each entity) and the
-          clarification answers instead of re-inferring them from the question.
+          clarification answers instead of re-inferring them from the question. Columns added
+          for display or required by a table rule are not a breach.
       - id: SG-2
         severity: blocking
         check: >-
@@ -401,14 +421,19 @@ nodes:
         conditional: true
         check: >-
           Follows the display and output-standardization rules shown in its input or the
-          retrieved schema (standard cardmember or detail columns to show, column aliases,
-          labels, units, formatting); not applicable when no such rule applies to the question.
+          retrieved schema: standard cardmember or detail columns a rule adds that the user did
+          NOT ask for, optional detail columns, column aliases, labels, units, formatting. Not
+          applicable when no such rule applies to the question. A column or detail the user
+          asked for is part of the requested output (SG-D, blocking), not SG-4D.
       - id: SG-5
         severity: blocking
         check: >-
           One read-only SELECT statement (no DML or DDL, no multiple statements), no SELECT *,
           no QUALIFY, no trailing semicolon; only tables and columns of the schema, each column
-          with its own table.
+          with its own table. Judge syntax by the product's database, SingleStore
+          (MySQL-compatible), not by ANSI SQL: there JOIN or INNER JOIN without ON is a valid
+          cross join (e.g. FROM t JOIN params p with a one-row parameters CTE); fail syntax only
+          for SQL that SingleStore rejects.
       - id: SG-6
         severity: minor
         conditional: true
@@ -441,7 +466,11 @@ nodes:
         source: plan_deliverables
         severity: blocking
         check: >-
-          this requested output is computed (metric, grouping, ordering and limit as asked).
+          this requested output is computed (metric, grouping, ordering and limit as asked)
+          and every detail the user asked to see for it is selected (e.g. merchant details
+          asked for: the merchant fields that give them, not one of them). A materially
+          incomplete requested output fails; standard columns the user did not ask for are
+          SG-4D, not SG-D.
       - id: SG-R
         source: reference_rules
         severity: blocking
@@ -479,7 +508,8 @@ nodes:
           Every issue it raised is real given the schema, table rules, validated mappings and
           SQL it saw. False alarms include: a cg_id filter claimed missing while present, the
           cg_id column claimed absent, YYYYMM billing-month period filters, a column claimed
-          absent that the schema has.
+          absent that the schema has, JOIN without ON claimed invalid (a valid cross join in
+          SingleStore).
       - id: SV-2
         severity: blocking
         check: >-

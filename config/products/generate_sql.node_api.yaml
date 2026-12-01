@@ -30,8 +30,12 @@
 #     entity_validation's mappings) is judged as CANDIDATES, never as the value finally applied;
 #     when the product can expose the final value, give it its own output field (e.g.
 #     resolved_values / applied_values) and the Node Judge judges that.
-#     status other than "complete" (or HTTP != 200) = trace unavailable for that question
-#     (recorded, never fatal). Unknown fields are ignored.
+#     A trace whose status is not "complete" (e.g. "error", "running"), or a session missing
+#     from a batch response, is asked for again (api_retries times, waiting
+#     api_retry_wait_seconds x attempt); still not complete, or HTTP != 200 = trace unavailable
+#     for that question: recorded with why (the trace's own message fields and its node runs
+#     with an error), never judged, left out of every node figure, never fatal. Unknown fields
+#     are ignored.
 #   raw_url (GET) -> the full raw session log (any JSON or text); used only by RCA. Repeated long
 #     texts (schema DDL, rules) are de-duplicated before the RCA call
 #     (evaluation.node_evaluation.max_raw_log_chars in the app config bounds the rest).

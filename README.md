@@ -484,13 +484,19 @@ failed questions. Off by default; it never changes the answer evaluation, its sc
    be encoded by a table, metric or rule instead of a value mapping (`EM-F`, `EV-F`, `SG-F`),
    retrieved categorical values are candidates, not the applied value (`EV-3`, `EV-F`), and a
    display-only rule breach is minor (`SG-4D`) while a result-changing one blocks (`SG-4`,
-   `SG-R`).
+   `SG-R`); a requested detail left out blocks (`SG-D`); an entity_type label fails only when it
+   puts the result at risk (`EM-2`); a cause question with supporting data cuts passes as
+   reasoning or combination query (`IC-3`, as the product prompt's examples do); syntax is
+   judged by SingleStore, where JOIN without ON is a cross join (`SG-5`, `SV-1`) (D277).
 2. **Node accuracy** (grounded like the answer evaluation, D274) runs when you press "Run node
    evaluation" after the Evaluate step (never from Run all):
    - per question, code fixes the node contract BEFORE reading any trace (logged as NODE
      CONTRACT): every node's requirements plus one check per question item it answers for;
    - the traces are fetched by the recorded session ids, in batches when the node API contract
-     has `batch` (POST, `max_sessions` per call, 180 s timeout, retries);
+     has `batch` (POST, `max_sessions` per call, 180 s timeout, retries); a trace that is not
+     complete (status "error", "running", ...) or missing from a batch is asked for again
+     (`api_retries`), then reported with why (its own message and its node runs with an error)
+     and left out of every figure; the report's "without a node trace" chip lists them (D277);
    - code checks first, then ONE Node Judge call per question (`judge_scope: question`, D275;
      `node` = one call per node), blind to the answer verdict: every requirement of every
      evaluated node decided for every run of that node (passed / failed / not_applicable only

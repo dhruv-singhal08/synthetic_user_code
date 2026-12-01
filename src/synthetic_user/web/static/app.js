@@ -604,7 +604,15 @@ function renderNodes() {
     return;
   }
   const traced = r.questions.filter((q) => q.trace_status === "ok");
-  const missing = r.questions.length - traced.length;
+  const untraced = r.questions.filter((q) => q.trace_status !== "ok");
+  const missing = untraced.length;
+  // Questions without a node trace (API error, trace status "error", ...): listed with why, never
+  // judged and left out of every figure, so a trace problem never lowers a pass rate (D277).
+  let noTrace = null;
+  if (missing) {
+    noTrace = el("button", { class: "chip issues-warn", type: "button", title: untraced.map((q) => `${q.question_id}: ${q.trace_note || "no trace"}`).join("\n"), text: `${missing} without a node trace · not judged; every figure uses the ${traced.length} traced (hover for why, click to list)` });
+    noTrace.addEventListener("click", () => filterToQuestions(untraced.map((q) => q.question_id), "questions without a node trace"));
+  }
   const agreement = Object.entries(r.verdict_agreement || {}).map(([node, c]) => {
     const name = (r.nodes.find((n) => n.node === node) || { name: node }).name;
     return `${name} vs answer evaluation: agrees ${(c.agree_pass || 0) + (c.agree_fail || 0)} · false pass ${c.false_pass || 0} · false fail ${c.false_fail || 0}${c.out_of_scope_fail ? ` · answer failed outside its scope ${c.out_of_scope_fail}` : ""}`;
@@ -613,7 +621,7 @@ function renderNodes() {
     el("b", { text: `${traced.length} of ${plural(r.questions.length, "question")} traced` }),
     el("span", { text: `evaluated ${when(r.created_at)}` }),
     r.node_information_hash ? el("span", { class: "muted", title: "Fingerprint of the node instructions this evaluation used (also in run.log). If it changes after you edit the file, the new version was used.", text: `node instructions ${r.node_information_hash}` }) : null,
-    missing ? el("span", { class: "issues-warn", title: r.questions.filter((q) => q.trace_status !== "ok").map((q) => `${q.question_id}: ${q.trace_note}`).join("\n"), text: `${missing} without a node trace: not judged, left out of every figure (hover for why)` }) : null,
+    noTrace,
     ...agreement.map((t) => el("span", { text: t })),
     r.judge_model ? el("span", { class: "muted", title: "The model that judged the nodes and the version of the Node Judge prompt (also in run.log)", text: `judge ${r.judge_model} · prompt ${r.judge_prompt_hash || "-"}` }) : null,
     ...(r.config_warnings || []).map((w) => el("span", { class: "issues-warn", text: `Warning: ${w}` })),

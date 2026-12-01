@@ -963,3 +963,17 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
 - NOT verified: how GPT-5.5 decides the new checks on real traces (re-run the same questions
   and compare entity_mapper / entity_validation / sql_generation pass rates and the failed
   requirement ids).
+
+## Second review: labels, intent, dialect, details, traces (2026-12-01) - user-shared review (D277)
+
+- Files: config/products/generate_sql.nodes.yaml + web/static/node_template.yaml (IC-3, EM-2,
+  SG-1, SG-4D, SG-5, SG-D, SV-1), generate_sql.node_api.yaml + node_api_template.yaml (trace
+  retries), adapters/node_trace.py (re-ask incomplete traces, explained note),
+  nodes/node_eval/attribution.py (review flag names the failed checks), web/static/app.js
+  (missing-trace chip), tests/nodes/test_node_eval.py (9 tests), README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 935 passed. E2E through the web API with one trace in
+  error: asked 3 times (that session only), note names entity_validation#1 (TimeoutError), KPIs
+  over the 2 traced questions, 2 Node Judge calls. Browser (Brave, headless): the chip lists the
+  question, hover shows why, the drawer shows the note; no JS errors.
+- NOT verified: GPT-5.5's decisions on the new check texts with real traces; why the product's
+  traces for Q003 / Q004 are in error (the new note will show what the trace says).

@@ -9,7 +9,8 @@ Here, in code, the judged runs meet the answer outcome:
   none, "unattributed" and the trace nodes that were not evaluated are the candidates.
 - every other own failure is a minor defect (non-blocking, or not tied to a failed answer).
 - conflicts are flagged for a human, never resolved here: a passed answer with a node that
-  scored 0 (outcome-changing) on its own.
+  scored 0 (outcome-changing) on its own, naming the checks that failed (D277), so the reviewer
+  sees at once whether the node judgement or the answer evaluation missed something.
 """
 
 from __future__ import annotations
@@ -19,7 +20,13 @@ from dataclasses import dataclass, field
 
 from synthetic_user.models.evaluation import EvaluationResult, Verdict
 from synthetic_user.models.execution import ExecutionRecord, ProductOutcome, ResponseClassification
-from synthetic_user.models.node_eval import NodeRunResult, NodeRunStatus
+from synthetic_user.models.node_eval import (
+    CheckOutcome,
+    CheckSource,
+    NodeRunResult,
+    NodeRunStatus,
+    Severity,
+)
 from synthetic_user.models.scenario import CapabilityClassification, Scenario
 
 
@@ -63,6 +70,17 @@ def _label(run: NodeRunResult) -> str:
     return f"{run.node}#{run.run} ({run.score:g})"
 
 
+def _zero_checks(run: NodeRunResult) -> str:
+    """The failed checks that score a run 0: code checks and blocking requirements."""
+    ids = [
+        c.check
+        for c in run.checks
+        if c.outcome is CheckOutcome.FAILED
+        and (c.source is CheckSource.CODE or c.severity is Severity.BLOCKING)
+    ]
+    return f" ({', '.join(ids)} failed)" if ids else ""
+
+
 def attribute(
     runs: Sequence[NodeRunResult], failed: bool | None, other_nodes: Sequence[str]
 ) -> Attribution:
@@ -79,8 +97,8 @@ def attribute(
     out.minor_defects = [_label(r) for r in own if r is not root]
     if failed is False:
         out.review_flags = [
-            f"the answer passed but {r.node}#{r.run} scored 0 on its own: review the node "
-            "judgement, the answer evaluation or the question's ambiguity label"
+            f"the answer passed but {r.node}#{r.run} scored 0 on its own{_zero_checks(r)}: "
+            "review the node judgement, the answer evaluation or the question's ambiguity label"
             for r in own
             if r.score == 0
         ]

@@ -8,8 +8,10 @@ a header value refers to the environment (``${VAR}``) and a credential header (A
 *token*, *key*, ...) must, so no secret is ever written in the contract stored with the run; the
 resolved values are scrubbed from every error and log line (D274).
 A timeout, connection error or HTTP 408 / 429 / 5xx is retried (``retries``, waiting
-``wait_seconds`` x attempt; D271). A failure is a ``NodeTraceError`` (or, for one session of a
-batch, its reason); the caller records it per question (never as a judged question).
+``wait_seconds`` x attempt; D271), and so is a session whose trace is not complete (e.g. status
+"error" or "running") or is missing from a batch response (D277). A failure is a
+``NodeTraceError`` (or, for one session of a batch, its reason, quoting the trace's own messages
+and its failed node runs); the caller records it per question (never as a judged question).
 """
 
 from __future__ import annotations
@@ -38,10 +40,17 @@ MAX_ERROR_BODY_CHARS = 300
 # Characters of a raw session log shown in run.log (the RCA call's condensed log is logged too).
 RAW_PREVIEW_CHARS = 3_000
 _RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# Trace contract fields that are not the trace's own message (the rest of its scalar top-level
+# fields are quoted when it is not complete).
+_CONTRACT_FIELDS = frozenset({"contract_version", "session_id", "status", "current_date"})
 
 
 class NodeTraceError(ProductAdapterError):
     """A node trace / raw log could not be fetched or read."""
+
+
+class IncompleteTraceError(NodeTraceError):
+    """The trace is not complete, or a batch response lacks the session: asked for again."""
 
 
 def literal_credentials(headers: Mapping[str, str]) -> list[str]:
@@ -100,16 +109,49 @@ class NodeTraceClient:
         return _parse(document, session_id)
 
     async def node_traces(self, session_ids: Sequence[str]) -> dict[str, NodeTrace | str]:
-        """session id -> its trace, or why it is unavailable. One POST with a batch API (raises
-        ``NodeTraceError`` when the whole call fails), else one GET per session."""
+        """session id -> its trace, or why it is unavailable. A session whose trace is not
+        complete or is missing from a batch response is asked for again, up to ``retries``
+        times, waiting ``wait_seconds`` x attempt (D277). One POST per attempt with a batch API
+        (raises ``NodeTraceError`` when the first call fails as a whole), else one GET per
+        session."""
+        out: dict[str, NodeTrace | str] = {}
+        pending = list(dict.fromkeys(session_ids))
+        attempt = 0
+        while pending:
+            attempt += 1
+            try:
+                fetched = await self._fetch_traces(pending)
+            except NodeTraceError as exc:
+                if attempt == 1:
+                    raise
+                fetched = dict.fromkeys(pending, exc)
+            again = [s for s in pending if isinstance(fetched[s], IncompleteTraceError)]
+            last = attempt > self._retries or not again
+            for session_id in pending:
+                found = fetched[session_id]
+                if isinstance(found, NodeTrace):
+                    out[session_id] = found
+                elif last or session_id not in again:
+                    asked = f" (asked {attempt} times)" if attempt > 1 else ""
+                    out[session_id] = self._scrub(f"{found}{asked}")
+            if last:
+                break
+            await asyncio.sleep(self._wait_seconds * attempt)
+            pending = again
+        return out
+
+    async def _fetch_traces(
+        self, session_ids: Sequence[str]
+    ) -> dict[str, NodeTrace | NodeTraceError]:
+        """One attempt: session id -> its trace or the error."""
         batch = self._api.batch
         if batch is None:
-            out: dict[str, NodeTrace | str] = {}
+            out: dict[str, NodeTrace | NodeTraceError] = {}
             for session_id in session_ids:
                 try:
                     out[session_id] = await self.node_trace(session_id)
                 except NodeTraceError as exc:
-                    out[session_id] = str(exc)
+                    out[session_id] = exc
             return out
         body = json.dumps({**batch.body, batch.session_ids_field: list(session_ids)}).encode()
         text = await self._call("POST", batch.url, body, preview=True)
@@ -126,15 +168,17 @@ class NodeTraceClient:
             for item in items
             if isinstance(item, dict) and isinstance(item.get("session_id"), str)
         }
-        result: dict[str, NodeTrace | str] = {}
+        result: dict[str, NodeTrace | NodeTraceError] = {}
         for session_id in session_ids:
             if session_id not in found:
-                result[session_id] = f"session {session_id} is not in the batch response"
+                result[session_id] = IncompleteTraceError(
+                    f"session {session_id} is not in the batch response"
+                )
                 continue
             try:
                 result[session_id] = _parse(found[session_id], session_id)
             except NodeTraceError as exc:
-                result[session_id] = str(exc)
+                result[session_id] = exc
         return result
 
     async def raw_log(self, session_id: str) -> str:
@@ -231,5 +275,32 @@ def _parse(document: object, session_id: str) -> NodeTrace:
     except ValueError as exc:  # schema error
         raise NodeTraceError(f"node trace of session {session_id} is not readable: {exc}") from exc
     if trace.status != "complete":
-        raise NodeTraceError(f"node trace of session {session_id} is {trace.status!r}")
+        raise IncompleteTraceError(_incomplete(document, trace, session_id))
     return trace
+
+
+def _incomplete(document: object, trace: NodeTrace, session_id: str) -> str:
+    """Why a trace is not complete, in the trace's own words: its scalar top-level fields other
+    than the contract's (whatever the API reports, e.g. an error message) and the node runs that
+    report an error."""
+    parts = [f"node trace of session {session_id} has status {trace.status!r}"]
+    if isinstance(document, dict):
+        said = {
+            key: value
+            for key, value in document.items()
+            if key not in _CONTRACT_FIELDS
+            and isinstance(value, str | int | float | bool)
+            and value != ""
+        }
+        if said:
+            parts.append(f"the trace says {json.dumps(said)[:MAX_ERROR_BODY_CHARS]}")
+    failed = [
+        f"{r.key} ({r.error or r.status})"
+        for r in trace.node_runs
+        if r.status == "error" or r.error
+    ]
+    runs = f"{len(trace.node_runs)} node run(s) recorded"
+    if failed:
+        runs += f", with an error: {', '.join(failed)}"[:MAX_ERROR_BODY_CHARS]
+    parts.append(runs)
+    return "; ".join(parts)

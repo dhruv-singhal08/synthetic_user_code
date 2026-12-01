@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from synthetic_user.models.evaluation import EvaluationResult
 from synthetic_user.models.execution import ExecutionRecord
 from synthetic_user.models.node_eval import (
     CheckOutcome,
+    CheckSource,
     GroundingSource,
     NodeApiContract,
     NodeCatalog,
@@ -45,6 +47,7 @@ from synthetic_user.nodes.node_eval.evidence import EvidenceRegistry, shrink_jso
 from synthetic_user.nodes.node_eval.judge_prompt import fit_tables
 from synthetic_user.nodes.rca.analyst import RcaCase, RootCauseAnalyst, needs_rca
 from synthetic_user.nodes.rca.condense import condense
+from synthetic_user.sql.parser import SqlglotParser
 from synthetic_user.web.server import STATIC_DIR
 from tests_support import evaluation_context, pack_spec
 
@@ -270,10 +273,14 @@ def _case(
     utterance: str = "Top card spenders in the UK?",
     filters: tuple[tuple[str, str], ...] = (("market", "UK"),),
     metrics: dict[str, float] | None = None,
+    question_id: str = "Q_001",
+    deliverables: tuple[dict[str, Any], ...] = (
+        {"action": "rank", "subject": "card spenders", "limit": 10},
+    ),
 ) -> NodeCase:
     question = QuestionCase.model_validate(
         {
-            "question_id": "Q_001",
+            "question_id": question_id,
             "scenario_id": scenario.id,
             "persona_id": "p",
             "mode": "grounded",
@@ -287,7 +294,7 @@ def _case(
                 "complexity": "simple",
             },
             "plan": {
-                "deliverables": [{"action": "rank", "subject": "card spenders", "limit": 10}],
+                "deliverables": list(deliverables),
                 "filters": [{"name": name, "value": value} for name, value in filters],
             },
             "evaluation_context": evaluation_context(["c"], reference_spec=pack_spec(pack)),
@@ -296,7 +303,7 @@ def _case(
     execution = ExecutionRecord.model_validate(
         {
             "execution_id": "EXE_001",
-            "question_id": "Q_001",
+            "question_id": question_id,
             "product_id": "p",
             "adapter": "fixture",
             "submitted_question": "q",
@@ -312,7 +319,7 @@ def _case(
         {
             "schema_version": 2,
             "evaluation_id": "EVAL_001",
-            "question_id": "Q_001",
+            "question_id": question_id,
             "scenario_id": scenario.id,
             "execution_id": "EXE_001",
             "product_outcome": "answered",
@@ -1059,6 +1066,7 @@ def _insights_trace(
     entities: list[dict[str, Any]],
     candidates: dict[str, list[str]],
     sql: str,
+    query_type: str = "direct_query",
 ) -> dict[str, Any]:
     """One session of the Insights agent as its trace API returns it: R1 intent, R2 toxicity,
     R3 table selection, R4 entity mapper, R5 categorical retrieval (context only), R6 entity
@@ -1095,7 +1103,7 @@ def _insights_trace(
                 "turn_type": "single_turn",
                 "standalone_query": "NA",
                 "intent": "data_query",
-                "query_type": "direct_query",
+                "query_type": query_type,
             },
         ),
         ("toxicity_detection", {"input": utterance}, {"is_toxic": False}),
@@ -1431,3 +1439,322 @@ async def test_a_display_only_rule_breach_is_minor_unless_the_answer_failed_on_i
     assert "capped by final_answer_metric:rules_adherence" in generation.reason
     if verdict == "pass":
         assert question.root_cause_node is None and question.review_flags == []
+
+
+# --- second review of a real run (D277): labels, intent, dialect, details, traces, root cause --
+
+# Q005: a one-row parameters CTE joined without ON (a cross join in SingleStore / MySQL).
+Q005_SQL = (
+    "WITH params AS (SELECT DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y%m') AS"
+    " last_month), curr AS (SELECT l.card_market, SUM(l.billed_amount) AS lodging_spend FROM"
+    " gcsinsight.lodging_spend l JOIN params p WHERE l.bill_month = p.last_month AND l.cg_id IN"
+    " ('DUMMY') GROUP BY l.card_market) SELECT card_market, lodging_spend FROM curr ORDER BY"
+    " lodging_spend DESC LIMIT 10"
+)
+
+
+def _observing(judge: Any, run_id: str, note: str) -> Any:
+    """``judge`` that also reports ``note`` as an observation on ``run_id``."""
+
+    def reply(system: str, user: str) -> dict[str, Any]:
+        out: dict[str, Any] = judge(system, user)
+        for run in out["runs"]:
+            if run["run_id"] == run_id:
+                run["observations"] = [note]
+        return out
+
+    return reply
+
+
+def test_the_shipped_rubric_after_the_second_review(
+    sample_scenarios: list[Scenario], sample_packs: list[ReferencePack]
+) -> None:
+    nodes = {n.id: n for n in _shipped_catalog().nodes}
+    own = {node: {r.id: r for r in spec.requirements} for node, spec in nodes.items()}
+    grounded = {node: {g.id: g for g in spec.grounded} for node, spec in nodes.items()}
+    # an entity_type label fails only when it puts the result at risk
+    em2 = own["entity_mapper"]["EM-2"]
+    assert em2.severity is Severity.MINOR
+    for phrase in (
+        "failed only when a label puts the result at risk",
+        "commercial card program, restaurants, lodging, airline, USD",
+        "note such a harmless label as an observation",
+    ):
+        assert phrase in _flat(em2.check), phrase
+    # a cause question with supporting data cuts: both labels the product's examples support
+    ic3 = _flat(own["intent_classification"]["IC-3"].check)
+    assert "support both reasoning_query and combination_query: either passes" in ic3
+    assert "direct_query for a question that asks why / recommend / predict" in ic3
+    # syntax is judged by the product's database: JOIN without ON is a cross join there
+    assert "JOIN or INNER JOIN without ON is a valid cross join" in _flat(
+        own["sql_generation"]["SG-5"].check
+    )
+    assert "JOIN without ON claimed invalid" in _flat(own[VALIDATOR]["SV-1"].check)
+    # a requested detail is the requested output (blocking); a standard extra column is minor
+    sgd = grounded["sql_generation"]["SG-D"]
+    assert sgd.severity is Severity.BLOCKING
+    assert "every detail the user asked to see for it is selected" in _flat(sgd.check)
+    sg4d = own["sql_generation"]["SG-4D"]
+    assert sg4d.severity is Severity.MINOR and "the user did NOT ask for" in _flat(sg4d.check)
+    assert "Columns added for display" in _flat(own["sql_generation"]["SG-1"].check)
+
+
+async def test_a_harmless_entity_type_label_is_an_observation_not_a_failure(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    note = "USD is labeled dimension; the default USD amount column already encodes it"
+    usd = {"entity_text": "USD", "entity_type": "dimension", "column": "billed_amount"}
+    trace = _insights_trace(
+        INSIGHTS_QUESTION,
+        tables=INSIGHTS_TABLES,
+        entities=[*INSIGHTS_ENTITIES, usd],
+        candidates=INSIGHTS_CANDIDATES,
+        sql=INSIGHTS_SQL,
+    )
+    llm = _llm(_observing(_judge(), "R4", note))
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "pass",
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics=ANSWER_PASSED,
+    )
+    report = await _insights_evaluator(llm, app_config, trace).evaluate([case])
+
+    mapper = next(r for r in report.questions[0].runs if r.node == "entity_mapper")
+    assert mapper.score == 1 and mapper.observations == [note]  # recorded, not scored
+    assert "note such a harmless label as an observation" in llm.calls[0].user
+
+
+async def test_a_cause_question_with_data_cuts_passes_either_query_type(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    utterance = (
+        "What caused ground transport spend to jump last month compared with the prior month?"
+        " Check it by transport type, supplier country, and merchant chain."
+    )
+    trace = _insights_trace(
+        utterance,
+        tables=INSIGHTS_TABLES,
+        entities=INSIGHTS_ENTITIES[:1],
+        candidates={},
+        sql=INSIGHTS_SQL,
+        query_type="reasoning_query",
+    )
+    llm = _llm(_judge())
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "pass",
+        utterance=utterance,
+        filters=(("transport category", "ground transport"),),
+        metrics=ANSWER_PASSED,
+    )
+    report = await _insights_evaluator(llm, app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    intent = next(r for r in question.runs if r.node == "intent_classification")
+    assert intent.score == 1 and question.review_flags == []
+    code = {c.check: c.outcome for c in intent.checks if c.source is CheckSource.CODE}
+    assert code["allowed_values:output.query_type"] is CheckOutcome.PASSED
+    prompt = llm.calls[0].user
+    assert "support both reasoning_query and combination_query: either passes" in prompt
+
+
+def test_the_answer_evaluation_parser_accepts_join_without_on(app_config: AppConfig) -> None:
+    """Q005: the answer evaluation parses SQL with the configured dialect (none = sqlglot's
+    default, MySQL-compatible); a join without ON reads as a cross join, so it raises no syntax
+    finding - and the node rubric (SG-5) now judges syntax by the same database."""
+    for dialect in (app_config.evaluation.sql_dialect, "mysql"):
+        parsed = SqlglotParser().parse(Q005_SQL, dialect=dialect)
+        assert parsed.parsed and not parsed.diagnostics, (dialect, parsed.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("sg5", "score", "flag"),
+    [
+        ("passed", 1.0, None),
+        # a judge that still calls it invalid: the passed answer is flagged with the check
+        ("failed", 0.0, "the answer passed but sql_generation#1 scored 0 on its own (SG-5 failed)"),
+    ],
+    ids=["valid-cross-join", "flagged-for-review"],
+)
+async def test_join_without_on_in_a_passed_answer(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+    sg5: str,
+    score: float,
+    flag: str | None,
+) -> None:
+    trace = _insights_trace(
+        INSIGHTS_QUESTION,
+        tables=INSIGHTS_TABLES,
+        entities=INSIGHTS_ENTITIES,
+        candidates=INSIGHTS_CANDIDATES,
+        sql=Q005_SQL,
+    )
+    script: Script = {("sql_generation", "SG-5"): (sg5, ["R7.output.sql_query"], None)}
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "pass",
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics=ANSWER_PASSED,
+    )
+    report = await _insights_evaluator(_llm(_judge(script)), app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    generation = next(r for r in question.runs if r.node == "sql_generation")
+    assert generation.score == score
+    if flag is None:
+        assert question.review_flags == []
+    else:
+        assert question.review_flags[0].startswith(flag)
+
+
+async def test_requested_details_left_out_block_the_sql_step(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    utterance = (
+        "Pull detailed restaurant charges over $1,000 from last month with the merchant name,"
+        " city and country."
+    )
+    sql = (
+        "SELECT l.merchant_name, l.billed_amount FROM gcsinsight.lodging_spend l WHERE"
+        " l.billed_amount > 1000 AND l.cg_id IN ('DUMMY')"
+    )
+    trace = _insights_trace(
+        utterance, tables=INSIGHTS_TABLES, entities=INSIGHTS_ENTITIES[:1], candidates={}, sql=sql
+    )
+    script: Script = {
+        # merchant city and country were asked for and are not selected
+        ("sql_generation", "SG-D:DELIVERABLE-1"): ("failed", ["R7.output.sql_query"], None),
+    }
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "fail",
+        utterance=utterance,
+        filters=(("amount", "over USD 1,000"), ("period", "last month")),
+        metrics={**ANSWER_PASSED, "semantic_correctness": 0.0},
+        deliverables=(
+            {"action": "lookup", "subject": "restaurant charges with merchant name, city, country"},
+        ),
+    )
+    report = await _insights_evaluator(_llm(_judge(script)), app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    generation = next(r for r in question.runs if r.node == "sql_generation")
+    assert generation.score == 0
+    assert generation.reason.startswith("Score 0: SG-D:DELIVERABLE-1 failed (blocking)")
+    assert question.root_cause_node == "sql_generation"
+    assert report.verdict_agreement == {VALIDATOR: {"false_pass": 1}}
+
+
+async def test_a_minor_mapper_defect_is_not_the_root_cause_of_a_failed_answer(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    trace = _insights_trace(
+        INSIGHTS_QUESTION,
+        tables=INSIGHTS_TABLES,
+        entities=INSIGHTS_ENTITIES,
+        candidates=INSIGHTS_CANDIDATES,
+        sql=INSIGHTS_SQL,
+    )
+    script: Script = {
+        ("entity_mapper", "EM-2"): ("failed", ["R4.output.entities[2].entity_type"], None),
+        ("entity_validation", "EV-1"): ("failed", ["R6.output.validation_status"], None),
+    }
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "fail",
+        utterance=INSIGHTS_QUESTION,
+        filters=INSIGHTS_FILTERS,
+        metrics={**ANSWER_PASSED, "semantic_correctness": 0.0},
+    )
+    report = await _insights_evaluator(_llm(_judge(script)), app_config, trace).evaluate([case])
+
+    (question,) = report.questions
+    scores = {r.node: r.score for r in question.runs}
+    assert scores["entity_mapper"] == 0.5 and scores["entity_validation"] == 0
+    # the earliest defect of any size vs the earliest own score-0 run
+    assert question.first_failing_node == "entity_mapper"
+    assert question.root_cause_node == "entity_validation"
+    assert "entity_mapper#1 (0.5)" in question.minor_defects
+    kpi = {k.node: k for k in report.nodes}
+    assert (kpi["entity_mapper"].root_causes, kpi["entity_validation"].root_causes) == (0, 1)
+
+
+async def test_a_trace_in_error_is_asked_again_then_reported_and_left_out(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    asked: Counter[str] = Counter()
+    broken_runs = [*_trace()["node_runs"][:3]]
+    broken_runs.append({**_trace()["node_runs"][3], "status": "error", "error": "timeout"})
+
+    async def send(request: HttpRequest) -> HttpResult:
+        session = request.url.split("/sessions/")[1].split("/")[0]
+        asked[session] += 1
+        trace = {**_trace(), "session_id": session}
+        if session == "BROKEN":  # the product's session failed: the same answer every time
+            trace |= {
+                "status": "error",
+                "error": "entity_mapper timed out after 60 s",
+                "node_runs": broken_runs,
+            }
+        elif asked[session] == 1:  # still being written: complete when asked again
+            trace["status"] = "running"
+        return HttpResult(200, json.dumps(trace).encode())
+
+    catalog = NodeCatalog.model_validate(CATALOG)
+    assert catalog.trace_api is not None
+    evaluator = NodeEvaluator(
+        _llm(_judge()),
+        app_config,
+        logging.getLogger("test"),
+        catalog=catalog,
+        client=NodeTraceClient(catalog.trace_api, send, retries=2, wait_seconds=0),
+        now=lambda: NOW,
+    )
+    scenario, pack = sample_scenarios[0], sample_packs[0]
+    report = await evaluator.evaluate(
+        [
+            _case(scenario, pack, "BROKEN", question_id="Q_001"),
+            _case(scenario, pack, "SLOW", question_id="Q_002"),
+        ]
+    )
+
+    assert asked == {"BROKEN": 3, "SLOW": 2}  # retries = 2
+    broken, slow = report.questions
+    assert broken.trace_status is TraceStatus.UNAVAILABLE and broken.runs == []
+    note = broken.trace_note or ""
+    assert note.startswith("node trace of session BROKEN has status 'error'")
+    assert 'the trace says {"error": "entity_mapper timed out after 60 s"}' in note
+    assert "4 node run(s) recorded, with an error: entity_mapper#1 (timeout)" in note
+    assert note.endswith("(asked 3 times)")
+    assert slow.trace_status is TraceStatus.OK and slow.runs
+    # left out of every figure: the node KPIs count the traced question only
+    assert report.traces_unavailable == 1
+    kpi = {k.node: k for k in report.nodes}
+    assert kpi["context_retrieval"].runs_scored == 1
+    assert kpi["context_retrieval"].questions_not_run == 0
+    assert node_rows(report)["Q_001"]["node_trace"] == f"unavailable: {note}"

@@ -294,6 +294,9 @@ class NodeCatalog(StrictModel):
     # Where a node run holds the date it was given as "today" (e.g. input.current_date), D278:
     # compared exactly with the trace's current_date; a difference is a date-source mismatch.
     current_date_paths: list[NonEmptyStr] = Field(default_factory=list)
+    # What this product's node-run fields hold, path -> meaning (e.g. "input.full_state": "the
+    # complete state when the node started"), shown to the Node Judge (D279).
+    trace_fields: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _unique(self) -> NodeCatalog:

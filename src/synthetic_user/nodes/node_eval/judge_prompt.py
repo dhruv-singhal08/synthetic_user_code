@@ -11,7 +11,7 @@ from typing import Any
 
 from synthetic_user.models.node_eval import CheckOutcome, NodeCheck, NodeRun, NodeSpec
 from synthetic_user.nodes.node_eval.contract import AssignedCheck, contract_lines
-from synthetic_user.nodes.node_eval.evidence import shrink_json
+from synthetic_user.nodes.node_eval.evidence import mark_repeats, shrink_json
 from synthetic_user.prompts.contracts import choices, render_contract
 from synthetic_user.prompts.templates import prompts_beside
 
@@ -48,6 +48,8 @@ class JudgeContext:
     plan: str
     tables: str
     schema: str
+    # What this product's node-run fields hold (node information ``trace_fields``, D279).
+    trace_fields: tuple[tuple[str, str], ...] = ()
 
 
 def _dump(value: Any) -> str:
@@ -56,36 +58,73 @@ def _dump(value: Any) -> str:
 
 def fit_tables(tables: Sequence[dict[str, Any]], max_chars: int) -> str:
     """Tables (cheat sheet / retrieved schema) as a JSON list within ``max_chars`` WITHOUT cutting
-    any rule (D271): each level starts from the full tables: 1. long calculated fields shortened
-    and "why" dropped; 2. also at most COLUMNS_KEPT column names per table; 3. column names left
+    any rule (D271). Each level starts from the full tables and gives up the least useful detail
+    first (D279): 1. "why" dropped; long descriptions, calculated fields and few-shot queries
+    shortened; a raw DDL left out when the table lists its columns (the same schema, already
+    structured); 2. column descriptions shortened, few-shot queries left out; 3. columns as
+    name, type and categorical marker only; 4. at most COLUMNS_KEPT columns; 5. column names left
     out (their number kept). Rules are always whole, even when that exceeds the budget. The list
     order is kept, so SCHEMA[i] stays the i-th table."""
     text = _dump(list(tables))
     if len(text) <= max_chars:
         return text
-    for keep in (None, COLUMNS_KEPT, 0):
-        text = _dump([_shrunk(t, keep) for t in tables])
+    for level in range(1, SHRINK_LEVELS + 1):
+        text = _dump([_shrunk(t, level) for t in tables])
         if len(text) <= max_chars:
             break
     return text
 
 
-# Characters kept per calculated field, and column names kept per table, when tables must shrink.
+SHRINK_LEVELS = 5
+# Characters kept per calculated field / few-shot query, table description and column
+# description, few-shot queries kept, and columns kept per table when tables must shrink.
 CALC_CHARS = 300
+DESCRIPTION_CHARS = 600
+COLUMN_DESCRIPTION_CHARS = 120
+FEWSHOT_KEPT = 3
 COLUMNS_KEPT = 25
+# Column fields kept from level 3 on.
+_COLUMN_CORE = ("name", "type", "categorical")
 
 
-def _shrunk(table: dict[str, Any], keep: int | None) -> dict[str, Any]:
+def _shrunk(table: dict[str, Any], level: int) -> dict[str, Any]:
     out = {k: v for k, v in table.items() if k != "why"}
     fields = table.get("calculated_fields")
     if isinstance(fields, list):
         out["calculated_fields"] = [_short(f, CALC_CHARS) for f in fields]
+    if isinstance(table.get("description"), str):
+        out["description"] = _short(table["description"], DESCRIPTION_CHARS)
     columns = table.get("columns")
-    if keep is not None and isinstance(columns, list) and len(columns) > keep:
-        if keep:
-            out["columns"] = [*columns[:keep], f"... {len(columns) - keep} more column(s)"]
-        else:
-            out["columns"] = f"{len(columns)} column(s), names left out to fit"
+    if isinstance(table.get("raw_ddl"), str) and isinstance(columns, list) and columns:
+        out["raw_ddl"] = (
+            f"{len(table['raw_ddl'])} characters, left out: the columns list holds this "
+            "table's schema"
+        )
+    shots = table.get("fewshot_queries")
+    if isinstance(shots, list) and shots:
+        out["fewshot_queries"] = (
+            [_short(q, CALC_CHARS) for q in shots[:FEWSHOT_KEPT]]
+            if level == 1
+            else f"{len(shots)} query(ies), left out to fit"
+        )
+    if isinstance(columns, list):
+        if level >= 3:
+            columns = [
+                {k: c[k] for k in _COLUMN_CORE if k in c} if isinstance(c, dict) else c
+                for c in columns
+            ]
+        elif level == 2:
+            columns = [
+                {**c, "description": _short(c["description"], COLUMN_DESCRIPTION_CHARS)}
+                if isinstance(c, dict) and isinstance(c.get("description"), str)
+                else c
+                for c in columns
+            ]
+        if level == 4 and len(columns) > COLUMNS_KEPT:
+            columns = [*columns[:COLUMNS_KEPT], f"... {len(columns) - COLUMNS_KEPT} more column(s)"]
+        out["columns"] = (
+            f"{len(columns)} column(s), names left out to fit" if level >= 5 else columns
+        )
     return out
 
 
@@ -140,38 +179,47 @@ def build_judge_prompt(
         )
         for block in nodes
     ]
-    run_blocks = [
-        PROMPTS.text(
-            "judged_run",
-            run_id=run_id,
-            run_key=run.key,
-            seq=run.seq,
-            turn=run.turn,
-            node_id=judged[run_id],
-            today=(
+    # A long value shown again (e.g. a schema DDL in several state fields of every run) becomes
+    # a reference to where it was first shown (D279); evidence ids still resolve the full data.
+    seen: dict[str, str] = {}
+    run_blocks = []
+    for run_id, run in session:
+        if run_id not in judged:
+            run_blocks.append(
                 PROMPTS.text(
-                    "given_today",
-                    given=given[run_id][0],
-                    path=given[run_id][1],
-                    current=context.current_date,
+                    "context_run",
+                    run_id=run_id,
+                    run_key=run.key,
+                    seq=run.seq,
+                    turn=run.turn,
+                    output=shrink_json(run.output, max_chars // 4),
                 )
-                if run_id in given
-                else ""
-            ),
-            input=shrink_json(run.input, max_chars),
-            output=shrink_json(run.output, max_chars),
+            )
+            continue
+        shown_input = mark_repeats(run.input, f"{run_id}.input", seen)
+        shown_output = mark_repeats(run.output, f"{run_id}.output", seen)
+        run_blocks.append(
+            PROMPTS.text(
+                "judged_run",
+                run_id=run_id,
+                run_key=run.key,
+                seq=run.seq,
+                turn=run.turn,
+                node_id=judged[run_id],
+                today=(
+                    PROMPTS.text(
+                        "given_today",
+                        given=given[run_id][0],
+                        path=given[run_id][1],
+                        current=context.current_date,
+                    )
+                    if run_id in given
+                    else ""
+                ),
+                input=shrink_json(shown_input, max_chars),
+                output=shrink_json(shown_output, max_chars),
+            )
         )
-        if run_id in judged
-        else PROMPTS.text(
-            "context_run",
-            run_id=run_id,
-            run_key=run.key,
-            seq=run.seq,
-            turn=run.turn,
-            output=shrink_json(run.output, max_chars // 4),
-        )
-        for run_id, run in session
-    ]
     user = PROMPTS.text(
         "user",
         context=PROMPTS.text(
@@ -185,6 +233,17 @@ def build_judge_prompt(
             criteria=context.criteria,
             plan=context.plan,
             tables=context.tables,
+        ),
+        trace_fields=(
+            PROMPTS.text(
+                "trace_fields",
+                fields="\n".join(
+                    PROMPTS.text("trace_field_line", path=path, meaning=meaning)
+                    for path, meaning in context.trace_fields
+                ),
+            )
+            if context.trace_fields
+            else ""
         ),
         nodes="\n".join(node_blocks),
         runs="\n".join(run_blocks),

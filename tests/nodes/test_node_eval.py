@@ -43,8 +43,9 @@ from synthetic_user.nodes.node_eval.checks import values_at
 from synthetic_user.nodes.node_eval.columns import node_columns, node_rows
 from synthetic_user.nodes.node_eval.contract import grounding_items, node_contract
 from synthetic_user.nodes.node_eval.evaluator import NodeCase, NodeEvaluator
-from synthetic_user.nodes.node_eval.evidence import EvidenceRegistry, shrink_json
+from synthetic_user.nodes.node_eval.evidence import EvidenceRegistry, schema_summary, shrink_json
 from synthetic_user.nodes.node_eval.judge_prompt import fit_tables
+from synthetic_user.nodes.node_eval.trace_check import Level, check_documents, read_documents
 from synthetic_user.nodes.rca.analyst import RcaCase, RootCauseAnalyst, needs_rca
 from synthetic_user.nodes.rca.condense import condense
 from synthetic_user.sql.parser import SqlglotParser
@@ -413,13 +414,29 @@ def test_evidence_ids_resolve_exactly() -> None:
 
 
 def test_shrink_keeps_every_key_and_marks_what_is_not_shown() -> None:
-    value = {"schema": "x" * 5_000, "items": list(range(100)), "keep": "short"}
+    value = {"schema": "x" * 5_000, "items": list(range(2_000)), "keep": "short"}
     text = shrink_json(value, 1_000)
     shown = json.loads(text)
     assert set(shown) == {"schema", "items", "keep"} and shown["keep"] == "short"
     assert "more characters not shown" in shown["schema"]
     assert shown["items"][0] == 0 and "more items not shown" in shown["items"][-1]
     assert shrink_json({"a": 1}, 1_000) == '{"a": 1}'
+
+
+def test_shrink_shares_the_budget_so_compact_fields_stay_whole() -> None:
+    """D279: a large nested state never shortens the node's compact fields."""
+    reason = "The metric time spent is not in the schema; asked the user to define it. " * 4
+    value = {
+        "failure_reason": reason,
+        "validation_status": "FAIL",
+        "full_state": {"shared_full_schema_ddl": "CREATE TABLE t (c INT) " * 2_000},
+        "available_context": {"list_of_actual_table_names": ["gcsinsight.cf_lodging_final_cdh"]},
+    }
+    shown = json.loads(shrink_json(value, 2_000))
+    assert shown["failure_reason"] == reason and shown["validation_status"] == "FAIL"
+    assert shown["available_context"] == value["available_context"]
+    assert "more characters not shown" in shown["full_state"]["shared_full_schema_ddl"]
+    assert len(shrink_json(value, 2_000)) <= 2_000
 
 
 def test_values_at_paths() -> None:
@@ -2040,3 +2057,257 @@ async def test_a_stale_trace_date_and_unreadable_or_missing_dates_are_reported(
         "current_date_paths input.current_date: in no node run, so the date each node was given "
         "is not compared with the trace's current date (set the path where the trace keeps it)"
     ]
+
+
+# --- richer node traces (D279): full state, context, raw writes, schema descriptions ----------
+
+LODGING = "gcsinsight.cf_lodging_final_cdh"
+LODGING_DDL = f"CREATE TABLE {LODGING} (" + ", ".join(f"c{i} DOUBLE" for i in range(500)) + ")"
+TIME_SPENT_REASON = (
+    "Total time spent is not a metric of the lodging table: no column or calculated field "
+    "defines it, so the user is asked what it means."
+)
+
+
+def _rich_trace() -> dict[str, Any]:
+    """The updated trace API response: compact node fields plus full_state / available_context
+    inputs, raw_writes / state_delta outputs, and a schema with descriptions."""
+    question = "Give total time spend for lodging in 2026?"
+    context = {"shared_full_schema_ddl": LODGING_DDL, "list_of_actual_table_names": [LODGING]}
+    state = {**context, "messages": [question]}
+    run = {"turn": 1, "status": "success", "run": 1}
+    return {
+        "contract_version": "1.0",
+        "session_id": "S1",
+        "status": "complete",
+        "current_date": "2026-11-25",
+        "turns": [{"turn": 1, "kind": "question", "text": question}],
+        "final": {"response_type": "clarification", "response": "What do you mean?", "turn": 1},
+        "retrieved_schemas": [
+            {
+                "schema_attempt": 1,
+                "tables": [
+                    {
+                        "alias": "hotel",
+                        "name": LODGING,
+                        "description": "Lodging transaction table: one row per hotel stay.",
+                        "columns": [
+                            {
+                                "name": "no_of_room_night",
+                                "type": "DOUBLE",
+                                "description": "Number of room nights stayed",
+                                "categorical": False,
+                            },
+                            "cg_id",
+                        ],
+                        "rules": [
+                            "1. This table includes cg_id.",
+                            "2. Default date column is bill_cycle_yr_mo_no.",
+                        ],
+                        "calculated_fields": [
+                            "transaction volume/count = SUM(CASE WHEN net_billed_amount > 0 "
+                            "THEN 1 ELSE 0 END)"
+                        ],
+                    }
+                ],
+            }
+        ],
+        "node_runs": [
+            {
+                **run,
+                "seq": 5,
+                "node": "context_retrieval",
+                "input": {"processed_input": question, "available_context": context},
+                "output": {
+                    "selected_tables": [LODGING],
+                    "in_scope": "yes",
+                    "date_validation": "valid",
+                    "raw_writes": {},
+                    "state_delta": {},
+                },
+            },
+            {
+                **run,
+                "seq": 7,
+                "node": "entity_mapper",
+                "input": {"effective_query": question, "available_context": context},
+                "output": {
+                    "entities": [],
+                    "missing_slots": ["time_spent_metric_definition"],
+                    "raw_writes": {
+                        "entity_mapper_output": {
+                            "entities": [{"entity_text": "lodging", "entity_type": "dimension"}]
+                        }
+                    },
+                    "state_delta": {},
+                },
+            },
+            {
+                **run,
+                "seq": 9,
+                "node": "entity_validation",
+                "input": {
+                    "query_text": question,
+                    "available_context": context,
+                    "full_state": state,
+                },
+                "output": {
+                    "validation_status": "FAIL",
+                    "failure_type": "missing_required_info",
+                    "failure_reason": TIME_SPENT_REASON,
+                    "updated_mappings": [],
+                    "raw_writes": {},
+                    "state_delta": {
+                        "entity_validation_result": {
+                            "before": None,
+                            "after": {"validation_status": "FAIL"},
+                        }
+                    },
+                },
+            },
+        ],
+    }
+
+
+def test_the_richer_trace_parses_and_every_part_is_citable() -> None:
+    trace = NodeTrace.model_validate(_rich_trace())
+    assert trace.status == "complete" and len(trace.node_runs) == 3
+    schema = schema_summary(trace)
+    (table,) = schema
+    # every table field is kept; a bare column name becomes an object
+    assert (table["alias"], table["description"]) == (
+        "hotel",
+        "Lodging transaction table: one row per hotel stay.",
+    )
+    assert table["columns"][1] == {"name": "cg_id"} and table["attempts"] == [1]
+    registry = EvidenceRegistry.build(trace, schema)
+    expected = {
+        "SCHEMA[0].description": "Lodging transaction table: one row per hotel stay.",
+        "SCHEMA[0].columns[0].description": "Number of room nights stayed",
+        "SCHEMA[0].columns[0].type": "DOUBLE",
+        "SCHEMA[0].columns[0].categorical": False,
+        "SCHEMA[0].rules[1]": "2. Default date column is bill_cycle_yr_mo_no.",
+        "R1.input.available_context.shared_full_schema_ddl": LODGING_DDL,
+        "R3.input.full_state.shared_full_schema_ddl": LODGING_DDL,
+        "R2.output.raw_writes.entity_mapper_output.entities[0].entity_text": "lodging",
+        "R3.output.state_delta.entity_validation_result.after.validation_status": "FAIL",
+    }
+    for evidence_id, value in expected.items():
+        assert registry.resolve(evidence_id) == value, evidence_id
+    assert registry.resolve("SCHEMA[0].calculated_fields[0]").startswith("transaction volume")
+
+
+async def test_the_node_judge_sees_the_richer_trace_and_cites_it(
+    app_config: AppConfig,
+    sample_scenarios: list[Scenario],
+    sample_packs: list[ReferencePack],
+) -> None:
+    script: Script = {
+        ("context_retrieval", "CR-S"): ("passed", ["SCHEMA[0].description"], None),
+        # "time spent" is not defined by any column description or calculated field
+        ("entity_mapper", "EM-S"): (
+            "passed",
+            ["R2.output.missing_slots[0]", "SCHEMA[0].columns[0].description"],
+            None,
+        ),
+        ("entity_validation", "EV-S"): (
+            "passed",
+            [
+                "R3.output.state_delta.entity_validation_result.after.validation_status",
+                "R3.input.available_context.shared_full_schema_ddl",
+            ],
+            None,
+        ),
+    }
+    llm = _llm(_judge(script))
+    case = _case(
+        sample_scenarios[0],
+        sample_packs[0],
+        "S1",
+        "pass",
+        utterance="Give total time spend for lodging in 2026?",
+        filters=(),
+        metrics=ANSWER_PASSED,
+    )
+    report = await _insights_evaluator(llm, app_config, _rich_trace()).evaluate([case])
+
+    assert len(llm.calls) == 1  # every cited nested / schema path exists: no repair call
+    (question,) = report.questions
+    runs = {r.node: r for r in question.runs}
+    assert {node: r.score for node, r in runs.items()} == {
+        "context_retrieval": 1.0,
+        "entity_mapper": 1.0,
+        "entity_validation": 1.0,
+    }
+    # the compact-field code checks still apply beside the richer fields
+    code = {c.check: c.outcome for c in runs["entity_validation"].checks}
+    assert code["allowed_values:output.validation_status"] is CheckOutcome.PASSED
+    assert code["consistency:2"] is CheckOutcome.PASSED
+    prompt = llm.calls[0].user
+    # the schema with its descriptions, rules and formulas
+    for shown in (
+        '"description": "Lodging transaction table: one row per hotel stay."',
+        '"description": "Number of room nights stayed"',
+        "2. Default date column is bill_cycle_yr_mo_no.",
+        "transaction volume/count = SUM(CASE WHEN net_billed_amount > 0",
+        "## TRACE FIELDS",
+        "- input.full_state: the complete graph state when the node started",
+    ):
+        assert shown in prompt, shown
+    # the DDL the product repeats in every run's context is shown once, compact fields whole
+    assert prompt.count(f"CREATE TABLE {LODGING} (") == 1
+    assert "…[same as R1.input.available_context" in prompt
+    assert json.dumps(TIME_SPENT_REASON) in prompt
+
+
+def test_fit_tables_gives_up_ddl_and_descriptions_before_columns_and_never_rules() -> None:
+    rules = [f"rule {i}: " + "r" * 80 for i in range(8)]
+    table = {
+        "name": LODGING,
+        "description": "d" * 2_000,
+        "raw_ddl": LODGING_DDL,
+        "fewshot_queries": [f"SELECT {i} FROM t" for i in range(10)],
+        "rules": rules,
+        "columns": [
+            {"name": f"c{i}", "type": "DOUBLE", "description": "x" * 300, "categorical": False}
+            for i in range(60)
+        ],
+    }
+    full = json.loads(fit_tables([table], 1_000_000))[0]
+    assert full == table  # within budget: everything
+    roomy = json.loads(fit_tables([table], 25_000))[0]
+    assert roomy["raw_ddl"].endswith("left out: the columns list holds this table's schema")
+    assert len(roomy["fewshot_queries"]) == 3 and len(roomy["description"]) < 700
+    assert "description" in roomy["columns"][0]
+    tight = json.loads(fit_tables([table], 6_000))[0]
+    assert tight["columns"][0] == {"name": "c0", "type": "DOUBLE", "categorical": False}
+    assert tight["rules"] == rules  # rules are never cut
+
+
+def test_check_node_trace_reads_a_saved_response_and_reports_what_the_judge_gets() -> None:
+    saved = (
+        'curl -X POST http://h/sessions/eval/batch -d \'{"session_ids": ["S1"]}\'\n'
+        + json.dumps({"requested": 1, "results": [_rich_trace(), {"session_id": "S2"}]})
+    )
+    documents = read_documents(saved)  # the curl body is skipped, the batch list is read
+    assert [d.get("session_id") for d in documents] == ["S1", "S2"]
+    checks = check_documents(
+        documents, _shipped_catalog(), max_node_chars=6_000, max_schema_chars=30_000
+    )
+    by_name = {(c.session, c.name): c for c in checks}
+    assert by_name[("S1", "status")].level is Level.OK
+    assert by_name[("S2", "status")].level is Level.OK  # a bare trace defaults to complete
+    assert by_name[("S1", "evidence id SCHEMA[0].columns[0].description")].level is Level.OK
+    assert by_name[("S1", "evidence id R3.input.full_state")].level is Level.OK
+    schema = by_name[("S1", "schema shown to the Node Judge")]
+    assert schema.level is Level.OK and "nothing left out" in schema.detail
+    # a node-file field the trace never holds is a warning to fix the path
+    assert by_name[("S1", "trace_fields output.special_writes")].level is Level.WARN
+    assert not [c for c in checks if c.level is Level.FAIL and c.session == "S1"]
+    bad = check_documents(
+        [{**_rich_trace(), "status": "error"}],
+        _shipped_catalog(),
+        max_node_chars=6_000,
+        max_schema_chars=30_000,
+    )
+    assert bad[-1].level is Level.FAIL and "'error'" in bad[-1].detail

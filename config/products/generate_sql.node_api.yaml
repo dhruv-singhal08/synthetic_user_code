@@ -21,11 +21,22 @@
 #      "final": {"response_type": "sql" | "clarification" | "unsupported" | ..., "response": "...",
 #                "turn": 2},
 #      "retrieved_schemas": [{"schema_attempt": 1, "tables": [{"name": "gcsinsight.cf_...",
-#                             "columns": [{"name": ..., "type": ...}], "rules": [...],
-#                             "calculated_fields": [...]}], "fewshot_queries": [...]}],
+#                             "alias": ..., "description": ...,
+#                             "columns": [{"name": ..., "type": ..., "description": ...,
+#                                          "categorical": true | false}], "rules": [...],
+#                             "calculated_fields": [...], "fewshot_queries": [...],
+#                             "raw_ddl": ...}], "fewshot_queries": [...]}],
 #      "node_runs": [{"seq": 1, "node": "intent_classification", "run": 1, "turn": 1,
 #                     "status": "success" | "error", "error": null, "duration_ms": 4750,
-#                     "input": {...node's own inputs}, "output": {...node's own outputs}}]}
+#                     "input": {...node's own inputs, "full_state": {...},
+#                               "available_context": {...}},
+#                     "output": {...node's own outputs, "raw_writes": {...},
+#                                "state_delta": {...}, "special_writes": {...}}}]}
+#     Every table field reaches the Node Judge (SCHEMA[i].description, .columns[k].description,
+#     .rules[n], .calculated_fields[n]; long parts shortened to max_schema_chars, rules never
+#     cut). Node input / output fields are shared within max_node_chars so the compact fields
+#     stay whole; a long value repeated in the prompt (e.g. the schema DDL in full_state and
+#     available_context) is shown once. What each field means: trace_fields in the node file.
 #     A list a node outputs for a later step to choose from (e.g. the categorical_values of
 #     entity_validation's mappings) is judged as CANDIDATES, never as the value finally applied;
 #     when the product can expose the final value, give it its own output field (e.g.
@@ -46,10 +57,10 @@ type: node_trace_api
 batch:
   url: "/sessions/eval/batch"
   session_ids_field: session_ids
-  body: {include_schemas: true}
+  body: {include_schemas: true, include_full_state: true}   # as the eval_url flags below
   results_field: results
   max_sessions: 5              # sessions per call (raise it if the API answers fast enough)
-eval_url: "/sessions/{session_id}/eval?include_schemas=true&include_trace=false"
+eval_url: "/sessions/{session_id}/eval?include_schemas=true&include_trace=false&include_full_state=true"
 raw_url: "/sessions/{session_id}?view=raw&max_chars=0&include_input_state=false"
 timeout_seconds: 180           # per call (a batch of traces can take minutes to build)
 ssl_verify: true               # false only for a test server with a self-signed certificate

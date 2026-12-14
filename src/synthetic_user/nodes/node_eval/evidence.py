@@ -14,6 +14,7 @@ the data, never a text comparison), then shows the value it points to next to th
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Sequence
@@ -27,9 +28,12 @@ _STEP = re.compile(r"\.([^.\[\]]+)|\[(\d+)\]")
 _MISSING = object()
 # Characters of an evidence value shown next to a decision (report, run.log).
 EVIDENCE_VALUE_CHARS = 300
-# Field-wise shrinking steps (longest string, most list items kept) tried in order until the
-# rendered JSON fits; every key is always kept, so cited paths stay valid.
-_SHRINK_STEPS = ((2_000, 60), (800, 30), (300, 15), (120, 8), (60, 4))
+# Shrinking (D279): characters always kept of a cut string, and of each list item kept.
+MIN_KEPT_CHARS = 40
+MIN_ITEM_CHARS = 80
+# A value at least this long (as JSON) shown again in the same prompt is replaced by a reference
+# to where it was first shown, e.g. a schema DDL a product passes in several state fields.
+REPEAT_MIN_CHARS = 300
 
 
 def run_ids(runs: Sequence[NodeRun]) -> dict[str, NodeRun]:
@@ -104,6 +108,35 @@ class EvidenceRegistry:
         return f"{evidence_id} = {text}"
 
 
+def schema_summary(trace: NodeTrace) -> list[dict[str, Any]]:
+    """The retrieved schemas with every table field the trace gives (D279): name, alias,
+    description, columns with their type / description / categorical marker, rules, calculated
+    fields, few-shot queries, raw DDL, ... - what the product gave its nodes. A table retrieved
+    again in a later attempt is listed once (latest attempt, every attempt named); a column given
+    as a bare name becomes {"name": ...}. The order is fixed: SCHEMA[i] evidence ids index this
+    list; ``fit_tables`` decides how much of it a prompt shows."""
+    out: dict[str, dict[str, Any]] = {}
+    for schema in trace.retrieved_schemas:
+        for table in schema.get("tables", []) or []:
+            if not isinstance(table, dict):
+                continue
+            name = str(table.get("name"))
+            attempts = out.get(name, {}).get("attempts", [])
+            out[name] = {
+                "name": name,
+                "attempts": [
+                    *(attempts if isinstance(attempts, list) else []),
+                    schema.get("schema_attempt"),
+                ],
+                **{k: v for k, v in table.items() if k not in ("name", "attempts", "columns")},
+                "columns": [
+                    c if isinstance(c, dict) else {"name": c}
+                    for c in table.get("columns", []) or []
+                ],
+            }
+    return list(out.values())
+
+
 def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
@@ -124,14 +157,67 @@ def _shrink(value: Any, max_str: int, max_items: int) -> Any:
 
 
 def shrink_json(value: Any, max_chars: int) -> str:
-    """JSON of ``value`` within ``max_chars`` where possible, shortening long strings and long
-    lists field by field (each cut marked) instead of cutting the text: every key stays, so the
-    judge knows exactly what it was not shown and every shown path is a valid evidence id."""
+    """JSON of ``value`` within ``max_chars`` where possible (D279). The budget is shared max-min
+    fair, recursively: parts that fit their share stay whole, only the largest parts are cut, so
+    a large nested state or context field never shortens the node's compact fields. Every key is
+    kept and every cut is marked, so the judge knows exactly what it was not shown and every
+    shown path is a valid evidence id."""
     text = _dump(value)
     if len(text) <= max_chars:
         return text
-    for max_str, max_items in _SHRINK_STEPS:
-        text = _dump(_shrink(value, max_str, max_items))
-        if len(text) <= max_chars:
-            break
-    return text
+    return _dump(_fit(value, max_chars))
+
+
+def _fit(value: Any, budget: int) -> Any:
+    if len(_dump(value)) <= budget:
+        return value
+    if isinstance(value, str):
+        keep = max(budget - MIN_KEPT_CHARS, MIN_KEPT_CHARS)
+        return f"{value[:keep]} …[{len(value) - keep} more characters not shown]"
+    if isinstance(value, dict):
+        overhead = 2 + sum(len(_dump(key)) + 4 for key in value)
+        shares = _fair_shares([len(_dump(v)) for v in value.values()], budget - overhead)
+        return {
+            key: _fit(item, share) for (key, item), share in zip(value.items(), shares, strict=True)
+        }
+    if isinstance(value, list):
+        room = max(budget - MIN_KEPT_CHARS, MIN_ITEM_CHARS)
+        count = max(1, min(len(value), room // MIN_ITEM_CHARS))
+        kept = value[:count]
+        shares = _fair_shares([len(_dump(v)) for v in kept], room - 2 * count)
+        out = [_fit(item, share) for item, share in zip(kept, shares, strict=True)]
+        if len(value) > count:
+            out.append(f"…[{len(value) - count} more items not shown]")
+        return out
+    return value
+
+
+def _fair_shares(sizes: Sequence[int], budget: int) -> list[int]:
+    """Max-min fair split of ``budget``: a part that needs less than an equal share gets what it
+    needs, the rest is split equally among the larger parts."""
+    shares = [0] * len(sizes)
+    remaining = max(budget, 0)
+    left = len(sizes)
+    for index in sorted(range(len(sizes)), key=lambda i: sizes[i]):
+        share = remaining // left if left else 0
+        shares[index] = min(sizes[index], share)
+        remaining -= shares[index]
+        left -= 1
+    return shares
+
+
+def mark_repeats(value: Any, path: str, seen: dict[str, str]) -> Any:
+    """``value`` with every long part (at least REPEAT_MIN_CHARS as JSON) that ``seen`` already
+    holds replaced by "…[same as <path>]"; new long parts are added to ``seen`` under their path
+    (an evidence id). Code compares exact values only; the full data stays citable."""
+    text = value if isinstance(value, str) else _dump(value)
+    if isinstance(value, str | dict | list) and len(text) >= REPEAT_MIN_CHARS:
+        key = hashlib.sha256(f"{type(value).__name__}:{text}".encode()).hexdigest()
+        if key in seen:
+            return f"…[same as {seen[key]}]"
+        seen[key] = path
+    if isinstance(value, dict):
+        return {k: mark_repeats(v, f"{path}.{k}", seen) for k, v in value.items()}
+    if isinstance(value, list):
+        return [mark_repeats(v, f"{path}[{i}]", seen) for i, v in enumerate(value)]
+    return value

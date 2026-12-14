@@ -21,7 +21,7 @@ user: |
 
   ## QUESTION CONTEXT (what the question needs; reference only, not evidence)
   ${context}
-
+  ${trace_fields}
   ## NODES TO JUDGE
   ${nodes}
 
@@ -35,7 +35,8 @@ user: |
   ## EVIDENCE IDS
   - R<k>.input... / R<k>.output... : a field of node run R<k> as shown above, as a JSON path with
     .field and [index] steps, e.g. R3.output.selected_tables[0] or R4.input.query.
-  - SCHEMA[i]... : a part of the retrieved schema, e.g. SCHEMA[0].rules[2], SCHEMA[1].columns[4].
+  - SCHEMA[i]... : a part of the retrieved schema, e.g. SCHEMA[0].rules[2], SCHEMA[0].description,
+    SCHEMA[1].columns[4].description, SCHEMA[0].calculated_fields[1].
   - TURN[n] : the text of conversation turn n.
   Cite the most specific path that shows the fact. Evidence for a run comes from that run, an
   EARLIER run, the schema or the turns, never from a later run. Ids that do not exist are
@@ -52,10 +53,16 @@ user: |
       the requirement needs, or the deciding value was not shown). Never guess.
   - evidence: a passed or failed decision cites at least one evidence id showing the deciding
     fact (for "X is absent", cite the field where it should be). Optional otherwise.
-  - Judge each run on its own input. Hold a node to a table rule, formula or categorical value
-    only when it appears in that run's input, an earlier node run or the retrieved schema; if
-    it appears only in the question context, decide unresolved (it cannot be shown to have
-    reached the node). Never judge a run by what a later run did.
+  - Judge each run on its own input. Hold a node to a table rule, description, formula or
+    categorical value only when it appears in that run's input (at any depth, including the
+    nested context or state it was given), an earlier node run or the retrieved schema: there it
+    is valid evidence that the node had access to it. If it appears only in the question
+    context, decide unresolved (it cannot be shown to have reached the node). Nested fields of a
+    run's output (e.g. its raw writes or state changes) are its own output. Never judge a run by
+    what a later run did.
+  - Read meanings from the schema: a column is what its description says, a measure is what a
+    rule or calculated field defines. A mapping, filter or verdict the schema the node received
+    does not support is a failure; one a table rule, default or clarification supports is not.
   - inherited_from: on a failed decision only, the earlier run id (R<k>, before this run) whose
     wrong output caused the failure, when correcting it was not this node's job. A node whose
     job is to check or correct earlier work (a validator, a judge) is not excused by it.
@@ -73,6 +80,8 @@ user: |
     current date the run used. A run marked "Given today" was given another date than the
     product's current date in QUESTION CONTEXT: judge it against the date it was given; code
     reports the difference as a date-source mismatch, so it is not this node's failure.
+  - A value "…[same as <evidence id>]" is identical to the value shown at that id (shown once
+    to save space); cite either id.
   - A value ending in "…[... not shown]" was shortened for this prompt: decide unresolved if the
     hidden part could matter.
   - observations: defects you notice that no requirement covers (optional; not scored).
@@ -122,6 +131,12 @@ judged_run: |
 # D278: shown above a judged run's input when it was given another "today" (code fact).
 given_today: |
   Given today: ${given} (${path}), not the product's current date ${current}: judge this run's date windows against ${given}.
+# D279: the node information's trace_fields, when given (empty otherwise).
+trace_fields: |
+
+  ## TRACE FIELDS (what this product's node runs hold; from the node information)
+  ${fields}
+trace_field_line: "- ${path}: ${meaning}"
 context_run: |
   ### ${run_id} · ${run_key} (step ${seq}, turn ${turn}) · context
   Output: ${output}

@@ -175,8 +175,12 @@ class NodeEvaluationSettings(_Section):
     """Node-level evaluation and root-cause analysis (D266), used only when a run turns node
     evaluation on and supplies its node information. Never changes the answer evaluation."""
 
-    # Characters of each node run's input / output sent to the Node Judge.
+    # Characters of each node run's input / output sent to the Node Judge (shared fairly: compact
+    # fields stay whole, large nested state / context fields are shortened first, D279).
     max_node_chars: int = Field(default=6_000, ge=500)
+    # Characters of the retrieved schema sent to the Node Judge (table and column descriptions,
+    # rules, calculated fields; shown once per prompt, rules never cut), D279.
+    max_schema_chars: int = Field(default=30_000, ge=2_000)
     # Characters of a session's raw log (after de-duplication) sent to one RCA call.
     max_raw_log_chars: int = Field(default=150_000, ge=5_000)
     # question: one Node Judge call per question for all its nodes; a node whose decisions in

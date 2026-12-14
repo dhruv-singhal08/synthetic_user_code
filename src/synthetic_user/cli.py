@@ -69,6 +69,8 @@ from synthetic_user.nodes.evaluator import EvaluationCase, Evaluator
 from synthetic_user.nodes.evaluator.benchmark import load_cases, load_scenarios, run_benchmark
 from synthetic_user.nodes.evaluator.bugs import consolidate_bugs
 from synthetic_user.nodes.evaluator.kpis import compute_kpis, kpis_csv
+from synthetic_user.nodes.node_eval.catalog import parse_node_catalog
+from synthetic_user.nodes.node_eval.trace_check import Level, check_documents, read_documents
 from synthetic_user.pipeline import RunInputs, RunSummary, Step, SyntheticUserPipeline
 from synthetic_user.prompts.smoke import SMOKE_SYSTEM, SMOKE_USER
 from synthetic_user.references.convert import refidx_to_catalog
@@ -260,6 +262,45 @@ def _check_reference(state: CliState, path: Path, guide: Path | None) -> None:
         f"chars={reference.rendered_chars()} max_chars={settings.reference.max_chars} "
         f"instructions={reference.instructions_name or 'default'}"
     )
+
+
+@app.command("check-node-trace")
+def check_node_trace_command(
+    ctx: typer.Context,
+    trace: Annotated[
+        Path,
+        typer.Option(
+            "--trace",
+            help="Saved node-trace API response (one trace or a batch response; a pasted curl "
+            "command before the JSON is skipped).",
+        ),
+    ],
+    nodes: Annotated[Path, typer.Option("--nodes", help="Node information file (YAML).")],
+    config: CommandConfigOption = None,
+    log_level: CommandLogLevelOption = None,
+) -> None:
+    """Check a saved node trace against the node information: what node evaluation will see
+    (D279). No API call, no LLM; exit 1 when a check fails."""
+    state = _state(ctx, config, log_level)
+    _guard(lambda: _check_node_trace(state, trace, nodes))
+
+
+def _check_node_trace(state: CliState, trace: Path, nodes: Path) -> None:
+    settings = load_config(state.config_path).evaluation.node_evaluation
+    catalog = parse_node_catalog(nodes.read_text(encoding="utf-8"))
+    checks = check_documents(
+        read_documents(trace.read_text(encoding="utf-8")),
+        catalog,
+        max_node_chars=settings.max_node_chars,
+        max_schema_chars=settings.max_schema_chars,
+    )
+    for item in checks:
+        typer.echo(item.line())
+    failed = [c for c in checks if c.level is Level.FAIL]
+    warned = [c for c in checks if c.level is Level.WARN]
+    typer.echo(f"{len(checks)} check(s): {len(failed)} failed, {len(warned)} warning(s)")
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command("convert-reference")

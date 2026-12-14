@@ -87,7 +87,7 @@ from synthetic_user.nodes.node_eval.contract import (
     question_pack,
 )
 from synthetic_user.nodes.node_eval.dates import date_facts
-from synthetic_user.nodes.node_eval.evidence import EvidenceRegistry
+from synthetic_user.nodes.node_eval.evidence import EvidenceRegistry, schema_summary
 from synthetic_user.nodes.node_eval.judge_prompt import (
     PROMPT_HASH,
     PROMPTS,
@@ -255,6 +255,7 @@ class NodeEvaluator:
         self._api = asyncio.Semaphore(node_settings.max_concurrency)
         self._calls = asyncio.Semaphore(settings.llm.max_concurrency)
         self._max_chars = node_settings.max_node_chars
+        self._max_schema_chars = node_settings.max_schema_chars
         self._scope = node_settings.judge_scope
         self._warnings: list[str] = []
         # node id -> configured paths seen with a value in at least one run; runs per node
@@ -422,7 +423,7 @@ class NodeEvaluator:
         ctx = CheckContext(
             trace=trace, supported=_supported(case.scenario), evaluation=case.evaluation
         )
-        schema = _schema_summary(trace)
+        schema = schema_summary(trace)
         registry = EvidenceRegistry.build(trace, schema)
         run_id_of = {run.seq: run_id for run_id, run in registry.runs.items()}
         ordered = sorted(trace.node_runs, key=lambda r: r.seq)
@@ -700,7 +701,8 @@ class NodeEvaluator:
             or "; ".join(case.scenario.success_criteria),
             plan="; ".join(f"{i.id}: {i.text}" for i in plan) or "-",
             tables=cheat_sheet,
-            schema=fit_tables(schema, self._max_chars * 3) if schema else "",
+            schema=fit_tables(schema, self._max_schema_chars) if schema else "",
+            trace_fields=tuple(self._catalog.trace_fields.items()),
         )
 
     # --- figures ----------------------------------------------------------------------------
@@ -1028,33 +1030,6 @@ def _check_line(check: NodeCheck) -> str:
     if check.score_cap is not None:
         line += f" (score cap {check.score_cap:g})"
     return line
-
-
-def _schema_summary(trace: NodeTrace) -> list[dict[str, Any]]:
-    """The retrieved schemas without column descriptions (names, rules, formulas); a table
-    retrieved again in a later attempt is listed once (latest attempt, every attempt named).
-    The order is fixed: SCHEMA[i] evidence ids index this list."""
-    out: dict[str, dict[str, Any]] = {}
-    for schema in trace.retrieved_schemas:
-        for table in schema.get("tables", []) or []:
-            if not isinstance(table, dict):
-                continue
-            name = str(table.get("name"))
-            attempts = out.get(name, {}).get("attempts", [])
-            out[name] = {
-                "name": name,
-                "attempts": [
-                    *(attempts if isinstance(attempts, list) else []),
-                    schema.get("schema_attempt"),
-                ],
-                "rules": table.get("rules", []),
-                "calculated_fields": table.get("calculated_fields", []),
-                "columns": [
-                    c.get("name") if isinstance(c, dict) else c
-                    for c in table.get("columns", []) or []
-                ],
-            }
-    return list(out.values())
 
 
 def _supported(scenario: Scenario) -> bool | None:

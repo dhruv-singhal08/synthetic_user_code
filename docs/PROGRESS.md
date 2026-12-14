@@ -994,3 +994,15 @@ tests/fixtures/fake_llm_script.json. Decisions D245-D249.
   real catalog (the facts and the rule are in its prompt; tests script the judge); the real
   path of each node's date in the Amex traces (input.current_date assumed: a warning says so if
   it is absent).
+
+## Richer node traces (2026-12-14) - user request (D279)
+
+- Files: nodes/node_eval/evidence.py (schema_summary, fair shrink, mark_repeats),
+  judge_prompt.py/.yaml (fit_tables levels, repeats, TRACE FIELDS, schema-meaning rules),
+  evaluator.py, trace_check.py (new) + cli.py (check-node-trace), models/node_eval.py
+  (trace_fields), core/config.py + config/app*.yaml (max_schema_chars), node file + node API
+  contract (+ UI copies), tests (5 new, 1 updated), README, DECISIONS.
+- Gate: ruff / format / mypy pass; pytest 953 passed. check-node-trace on a curl-prefixed batch
+  sample: 33 checks, 0 failed.
+- NOT verified: the real endpoint's response (no saved node_modified_response.txt here; run
+  check-node-trace on it); whether the batch endpoint takes include_full_state in its body.

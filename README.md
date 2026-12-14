@@ -524,7 +524,16 @@ failed questions. Off by default; it never changes the answer evaluation, its sc
    decisions; date-source mismatches and a stale trace date are reported whatever the outcome.
    `current_date_paths` in the node file names where a run holds the date it was given (e.g.
    `input.current_date`): such a run is judged against its own date ("Given today" in the
-   prompt). The report shows one chip per category. Progress is saved after every question
+   prompt). The report shows one chip per category.
+   Richer traces (D279): every retrieved-schema table field reaches the Node Judge (description,
+   alias, columns with type / description / categorical marker, rules, calculated fields;
+   `max_schema_chars`, rules never cut; `SCHEMA[0].columns[3].description` is citable); node
+   inputs / outputs share `max_node_chars` fairly (compact fields whole, large nested
+   `full_state` / `available_context` shortened first) and a long value repeated in the prompt
+   (e.g. the schema DDL) is shown once; `trace_fields` in the node file tells the judge what
+   each nested field holds. `synthetic-user check-node-trace --trace <saved response> --nodes
+   <node file>` checks a saved response (a pasted curl prefix is skipped) before a run: fields
+   present, schema shown, run sizes, evidence ids resolving; no API call, no LLM. Progress is saved after every question
    (`node_evaluation.progress.json`) and an interrupted run resumes. Stored in
    `node_evaluation.json`; the Excel download with node details adds the sheets Node accuracy,
    Node requirements, Node checks (every decision with its evidence) and Node review (one row

@@ -65,6 +65,20 @@ product: insights_nl2sql
 # trace keeps the date each node received.
 current_date_paths: [input.current_date]
 
+# What the node runs of this trace API hold besides each node's compact fields (D279), shown to
+# the Node Judge. A run is judged on its own input and output (every nested field), earlier
+# runs, the retrieved schema and the turns: anything there was available to the node. The
+# retrieved schema (SCHEMA[i]: table description, columns with type / description / categorical
+# marker, rules, calculated fields) is the structured form of the schema DDL in these fields.
+trace_fields:
+  input.full_state: the complete graph state when the node started (shortened if large)
+  input.available_context: >-
+    the upstream context focused on this node (schema DDL, table descriptions, rules, few-shot
+    queries, clarifications)
+  output.raw_writes: the node's actual raw writes
+  output.state_delta: the state changes the node made (before / after)
+  output.special_writes: other channel writes of the node
+
 nodes:
   - id: intent_classification
     name: Intent classification
@@ -202,6 +216,13 @@ nodes:
           years, out_of_range_future for dates after the current date, valid for the current
           year, partially past periods and questions without dates; numbers that are not
           dates are not read as dates.
+      - id: CR-S
+        severity: blocking
+        check: >-
+          The selected tables and actual table names are supported by the table descriptions
+          and rules the node received and by the question: a domain term (e.g. lodging, hotel)
+          is served by the table whose description and rules cover that domain; a table chosen
+          against its description fails.
     grounded:
       - id: CR-T
         source: reference_tables
@@ -268,6 +289,14 @@ nodes:
         check: >-
           missing_slots lists only truly missing metric slots; no grouping slot for a plain
           top-N request.
+      - id: EM-S
+        severity: blocking
+        check: >-
+          Each mapping means what the user asked, by the schema the node received: a column's
+          description, a table rule or a calculated field must support mapping the entity to it
+          (or a clarification answer chose it). A requested metric the schema does not define
+          (e.g. "time spent" for lodging) is not mapped to a merely related column (e.g.
+          no_of_room_night) without such support: it goes to missing_slots instead.
     grounded:
       # A question-plan filter is not always a column value: many are domain or category terms
       # that this product encodes by choosing a table, metric, calculated field or rule-driven
@@ -367,6 +396,15 @@ nodes:
         check: >-
           After a clarification was answered, the answer is used in the mappings (e.g. the
           chosen limit, value or column).
+      - id: EV-S
+        severity: blocking
+        check: >-
+          PASS / FAIL and the approved mappings are justified by what this run received: table
+          and column descriptions, table rules, calculated fields, retrieved values and resolved
+          clarifications. A requested metric the schema does not define, or whose meaning stays
+          ambiguous, is not approved on an invented mapping: the run FAILs with
+          missing_required_info (asking a business-friendly clarification) - unless a table
+          rule, default or earlier clarification settles it.
     grounded:
       - id: EV-F
         source: plan_filters
@@ -459,6 +497,13 @@ nodes:
         check: >-
           A repair run (previous SQL and validator feedback in its input) fixes every MAJOR
           issue of the feedback with minimal changes and adds no new problem.
+      - id: SG-S
+        severity: blocking
+        check: >-
+          Columns are used for what their descriptions say, and the SQL invents no filter or
+          literal value: every filter and literal comes from the question, the validated
+          mappings, retrieved values, a table rule or default, or a resolved clarification.
+          (Rule and formula adherence itself is SG-4 / SG-R.)
     grounded:
       - id: SG-F
         source: plan_filters
@@ -485,10 +530,12 @@ nodes:
         conditional: true
         check: >-
           when this rule changes the result of this question (metric, table, column, population
-          or filter, time window, privacy or safety, valid SQL), the SQL follows it. not
-          applicable when the question does not touch what the rule governs or the rule only
-          sets display or output standardization (judged by SG-4D); a display-only breach of
-          this rule is not a failure of SG-R.
+          or filter, time window, privacy or safety, valid SQL) and reached the node (in its
+          input, an earlier run or the retrieved schema), the SQL follows it; a rule that
+          reached the node in none of these is unresolved. not applicable when the question
+          does not touch what the rule governs or the rule only sets display or output
+          standardization (judged by SG-4D); a display-only breach of this rule is not a
+          failure of SG-R.
 
   - id: sql_query_validator_llm_as_judge
     # Other exact names the trace may use for this node (e.g. a subgraph-prefixed name).
@@ -513,8 +560,9 @@ nodes:
       - id: SV-1
         severity: blocking
         check: >-
-          Every issue it raised is real given the schema, table rules, validated mappings and
-          SQL it saw. False alarms include: a cg_id filter claimed missing while present, the
+          Every issue it raised is real given the SQL, the validated mappings and the schema it
+          saw (table and column descriptions, table rules, calculated fields); an issue resting
+          on a wrong reading of them is a false alarm. False alarms include: a cg_id filter claimed missing while present, the
           cg_id column claimed absent, YYYYMM billing-month period filters, a column claimed
           absent that the schema has, JOIN without ON claimed invalid (a valid cross join in
           SingleStore), top N and bottom N chosen independently called overlapping (separate
@@ -524,8 +572,9 @@ nodes:
         check: >-
           It does not PASS SQL that breaks a hard rule: cg_id missing or neutralised (one
           effective cg_id IN ('DUMMY') filter across an INNER JOIN is enough), DML or DDL,
-          SELECT *, multiple statements, a column not in the schema, or a change of the
-          requested metric, grain, population or time window.
+          SELECT *, multiple statements, a column not in the schema, a column used against its
+          description or a calculated-field formula, a mapping it saw broken, or a change of
+          the requested metric, grain, population or time window.
       - id: SV-3
         severity: blocking
         check: >-
